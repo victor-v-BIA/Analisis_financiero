@@ -2,7 +2,10 @@
 primaryColor = "#0F2E85"
 
 [logger]
-level = "debug"
+level = "info"
 
 [client]
 showErrorDetails = true
+
+[server]
+fileWatcherType = "none"
