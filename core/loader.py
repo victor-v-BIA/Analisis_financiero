@@ -1742,7 +1742,12 @@ def _factor_mxn_productos(
 
 
 def emitidos_productos_sat(
-    df: pd.DataFrame, df_encabezados: pd.DataFrame
+    df: pd.DataFrame,
+    df_encabezados: pd.DataFrame,
+    *,
+    uuids_locales_procesados: set[str] | None = None,
+    incluir_detalle: bool = True,
+    solo_resumen: bool = False,
 ) -> pd.DataFrame:
     """Cruza productos emitidos con facturas activas y calcula subtotal y total por partida en MXN."""
     columna_clave_sat = buscar_columna(df.columns, "Clave SAT")
@@ -1805,26 +1810,27 @@ def emitidos_productos_sat(
     estatus_valido = estatus.isin({"activo", "vigente"})
     tipo_valido = tipo.isin({"factura", "ingreso", "i"})
     admisibles = tiene_cruce & estatus_valido & tipo_valido
-    sin_cruce = base.loc[~tiene_cruce]
-    columnas_detalle = [
-        columna for columna in (
-            "Fecha", "Partida", "Clave", "Descripcion", "RFC Receptor",
-            "Razon Social Receptor", "Cantidad", "Unidad", "Importe",
-            "Descuento", "Moneda", "Tipo de Cambio", "Tipo de Cambio DOF",
-        )
-        if columna in sin_cruce.columns
-    ]
-    detalle_sin_cruce = sin_cruce[columnas_detalle].copy().reset_index(drop=True)
-    detalle_sin_cruce.insert(
-        0, "UUID CFDI Emitido", sin_cruce["UUID"].reset_index(drop=True)
-    )
     atributos_cruce = {
         "filas_sin_cruce": int((~tiene_cruce).sum()),
-        "detalle_partidas_sin_cruce": detalle_sin_cruce,
         "filas_ncr_excluidas": int((tiene_cruce & ~tipo_valido).sum()),
         "filas_cancelados_excluidas": int((tiene_cruce & ~estatus_valido).sum()),
         "filas_descartadas": int((~admisibles).sum()),
     }
+    if incluir_detalle:
+        sin_cruce = base.loc[~tiene_cruce]
+        columnas_detalle = [
+            columna for columna in (
+                "Fecha", "Partida", "Clave", "Descripcion", "RFC Receptor",
+                "Razon Social Receptor", "Cantidad", "Unidad", "Importe",
+                "Descuento", "Moneda", "Tipo de Cambio", "Tipo de Cambio DOF",
+            )
+            if columna in sin_cruce.columns
+        ]
+        detalle_sin_cruce = sin_cruce[columnas_detalle].copy().reset_index(drop=True)
+        detalle_sin_cruce.insert(
+            0, "UUID CFDI Emitido", sin_cruce["UUID"].reset_index(drop=True)
+        )
+        atributos_cruce["detalle_partidas_sin_cruce"] = detalle_sin_cruce
     d = base.loc[admisibles].copy()
     if d.empty:
         d.attrs.update({
@@ -1832,6 +1838,10 @@ def emitidos_productos_sat(
             "filas_sin_tipo_cambio": 0,
             "filas_tc_dof": 0,
         })
+        if solo_resumen:
+            resumen = _resumir_productos_sat(d)
+            resumen.attrs.update(d.attrs)
+            return resumen
         return d
 
     def columna_opcional(nombre):
@@ -1875,9 +1885,17 @@ def emitidos_productos_sat(
         & d["Clave"].str.fullmatch(r"\d{8}")
         & factor.notna()
     )
-    primeras_filas = d.loc[fila_base_valida].drop_duplicates(
+    primeras_candidatas = d.loc[fila_base_valida].drop_duplicates(
         "UUID", keep="first"
-    ).index
+    )
+    if uuids_locales_procesados is None:
+        primeras_filas = primeras_candidatas.index
+    else:
+        uuid_primero = primeras_candidatas["UUID"].astype(str)
+        primeras_filas = primeras_candidatas.index[
+            ~uuid_primero.isin(uuids_locales_procesados)
+        ]
+        uuids_locales_procesados.update(uuid_primero.tolist())
     filas_duplicadas = ~d.index.isin(primeras_filas)
     local_tras = numero_opcional("Importe Local Trasladado").where(
         ~filas_duplicadas, 0.0
@@ -1922,10 +1940,14 @@ def emitidos_productos_sat(
         "filas_tc_dof": int(usa_tc_dof.sum()),
         "filas_descartadas": filas_descartadas,
     })
+    log_df("Barrido y Visoría | Productos emitidos procesados", salida)
+    if solo_resumen:
+        resumen = _resumir_productos_sat(salida)
+        resumen.attrs.update(salida.attrs)
+        return resumen
     return salida
 
 
-@st.cache_data(show_spinner="Leyendo los productos emitidos…", max_entries=1, ttl=600)
 def _emitidos_productos_cache(
     nombre: str,
     contenido,
@@ -1933,9 +1955,20 @@ def _emitidos_productos_cache(
     contenido_encabezados,
     version: str,
 ) -> pd.DataFrame:
-    return emitidos_productos_sat(
-        _leer_archivo_clase_sat(nombre, contenido),
-        _leer_archivo_clase_sat(nombre_encabezados, contenido_encabezados),
+    archivos, file_hash = _preparar_archivos_cache(
+        (nombre, contenido),
+        (nombre_encabezados, contenido_encabezados),
+    )
+    (nombre_productos, contenido_productos), (
+        nombre_base, contenido_base
+    ) = archivos
+    return _emitidos_productos_resumen_cache(
+        nombre_productos,
+        contenido_productos,
+        nombre_base,
+        contenido_base,
+        file_hash,
+        version,
     )
 
 
@@ -2052,8 +2085,16 @@ def _emparejar_bloques_egresos(
 
 
 def egresos_productos_sat(
-    df: pd.DataFrame, df_encabezados: pd.DataFrame
-) -> pd.DataFrame:
+    df: pd.DataFrame,
+    df_encabezados: pd.DataFrame,
+    *,
+    uuids_locales_procesados: set[str] | None = None,
+    conteos_documentos: dict[str, set[str]] | None = None,
+    block_id_offset: int = 0,
+    asignaciones_bloques: dict[int, int] | None = None,
+    solo_bloques: bool = False,
+    solo_resumen: bool = False,
+) -> pd.DataFrame | tuple[list[dict], pd.DataFrame]:
     """Cruza CFDIs recibidos con encabezados, limpia comprobantes y calcula importes MXN por partida."""
     columna_clave = buscar_columna(df.columns, "Codigo SAT") or buscar_columna(
         df.columns, "Clave"
@@ -2270,6 +2311,7 @@ def egresos_productos_sat(
             raise ValueError(
                 "El archivo parece reordenado: Partida no conserva secuencias consecutivas 1..N."
             )
+        block_ids = block_ids + block_id_offset
         base["Block_ID"] = block_ids
         base["Documento_ID"] = "BLOCK-" + block_ids.astype(str)
         base["ImpLocalTras_Dedup"] = base["ImpLocalTras_Original"].where(
@@ -2278,24 +2320,6 @@ def egresos_productos_sat(
         base["ImpLocalRet_Dedup"] = base["ImpLocalRet_Original"].where(
             empieza_bloque, 0.0
         )
-
-        encabezados["Fecha_Huella"] = a_fecha(
-            df_encabezados[campos_huella["Fecha"]]
-        ).reset_index(drop=True)
-        encabezados["RFC_Huella"] = (
-            df_encabezados[campos_huella["RFC Emisor"]]
-            .fillna("").astype(str).str.strip().str.upper().reset_index(drop=True)
-        )
-        encabezados["Moneda_Huella"] = (
-            df_encabezados[campos_huella["Moneda"]]
-            .fillna("").astype(str).str.strip().str.upper().reset_index(drop=True)
-        )
-        encabezados["SubTotal_Huella"] = a_numero(
-            df_encabezados[campos_huella["SubTotal"]]
-        ).reset_index(drop=True)
-        encabezados["Total_Huella"] = a_numero(
-            df_encabezados[campos_huella["Total"]]
-        ).reset_index(drop=True)
 
         def crear_huella(fecha, rfc, moneda, subtotal, total):
             if (
@@ -2307,49 +2331,71 @@ def egresos_productos_sat(
                 return None
             return (fecha, rfc, moneda, round(float(subtotal), 2), round(float(total), 2))
 
-        encabezados["huella"] = [
-            crear_huella(fecha, rfc, moneda, subtotal, total)
-            for fecha, rfc, moneda, subtotal, total in zip(
-                encabezados["Fecha_Huella"],
-                encabezados["RFC_Huella"],
-                encabezados["Moneda_Huella"],
-                encabezados["SubTotal_Huella"],
-                encabezados["Total_Huella"],
+        if solo_bloques or asignaciones_bloques is None:
+            encabezados["Fecha_Huella"] = a_fecha(
+                df_encabezados[campos_huella["Fecha"]]
+            ).reset_index(drop=True)
+            encabezados["RFC_Huella"] = (
+                df_encabezados[campos_huella["RFC Emisor"]]
+                .fillna("").astype(str).str.strip().str.upper().reset_index(drop=True)
             )
-        ]
-        bloques = []
-        for block_id, grupo in base.groupby("Block_ID", sort=True):
-            fechas = grupo["Fecha"].dropna().unique()
-            rfcs = grupo["RFC_Emisor"].dropna().unique()
-            monedas = grupo["Moneda"].dropna().unique()
-            bloque_valido = (
-                len(fechas) == 1
-                and len(rfcs) == 1
-                and len(monedas) == 1
-                and grupo["Importe"].notna().all()
-                and np.isfinite(grupo["Importe"]).all()
-                and bool(rfcs[0])
+            encabezados["Moneda_Huella"] = (
+                df_encabezados[campos_huella["Moneda"]]
+                .fillna("").astype(str).str.strip().str.upper().reset_index(drop=True)
             )
-            huella = None
-            if bloque_valido:
-                subtotal = grupo["Importe"].sum()
-                total_original = (
-                    grupo["Importe"]
-                    - grupo["Descuento"]
-                    + grupo["Impuestos_Trasladados"]
-                    + grupo["ImpLocalTras_Dedup"]
-                    - grupo["Impuestos_Retenidos"]
-                    - grupo["ImpLocalRet_Dedup"]
-                ).sum()
-                huella = crear_huella(
-                    fechas[0], rfcs[0], monedas[0], subtotal, total_original
+            encabezados["SubTotal_Huella"] = a_numero(
+                df_encabezados[campos_huella["SubTotal"]]
+            ).reset_index(drop=True)
+            encabezados["Total_Huella"] = a_numero(
+                df_encabezados[campos_huella["Total"]]
+            ).reset_index(drop=True)
+            encabezados["huella"] = [
+                crear_huella(fecha, rfc, moneda, subtotal, total)
+                for fecha, rfc, moneda, subtotal, total in zip(
+                    encabezados["Fecha_Huella"],
+                    encabezados["RFC_Huella"],
+                    encabezados["Moneda_Huella"],
+                    encabezados["SubTotal_Huella"],
+                    encabezados["Total_Huella"],
                 )
-            bloques.append({
-                "id": int(block_id),
-                "huella": huella,
-                "puntaje_ncr": _puntaje_bloque_ncr(grupo),
-            })
-        asignaciones = _emparejar_bloques_egresos(bloques, encabezados)
+            ]
+            bloques = []
+            for block_id, grupo in base.groupby("Block_ID", sort=True):
+                fechas = grupo["Fecha"].dropna().unique()
+                rfcs = grupo["RFC_Emisor"].dropna().unique()
+                monedas = grupo["Moneda"].dropna().unique()
+                bloque_valido = (
+                    len(fechas) == 1
+                    and len(rfcs) == 1
+                    and len(monedas) == 1
+                    and grupo["Importe"].notna().all()
+                    and np.isfinite(grupo["Importe"]).all()
+                    and bool(rfcs[0])
+                )
+                huella = None
+                if bloque_valido:
+                    subtotal = grupo["Importe"].sum()
+                    total_original = (
+                        grupo["Importe"]
+                        - grupo["Descuento"]
+                        + grupo["Impuestos_Trasladados"]
+                        + grupo["ImpLocalTras_Dedup"]
+                        - grupo["Impuestos_Retenidos"]
+                        - grupo["ImpLocalRet_Dedup"]
+                    ).sum()
+                    huella = crear_huella(
+                        fechas[0], rfcs[0], monedas[0], subtotal, total_original
+                    )
+                bloques.append({
+                    "id": int(block_id),
+                    "huella": huella,
+                    "puntaje_ncr": _puntaje_bloque_ncr(grupo),
+                })
+            if solo_bloques:
+                return bloques, encabezados
+            asignaciones = _emparejar_bloques_egresos(bloques, encabezados)
+        else:
+            asignaciones = asignaciones_bloques
         encabezados_por_indice = encabezados.set_index("_Orden_Encabezado")
         por_bloque = {
             int(block_id): int(indice_encabezado)
@@ -2385,9 +2431,17 @@ def egresos_productos_sat(
     columna_documento = "UUID" if modo_uuid else "Block_ID"
     if modo_uuid:
         fila_local_valida &= base["UUID"].ne("")
-    primeras_filas_locales = base.loc[fila_local_valida].drop_duplicates(
+    primeras_candidatas_locales = base.loc[fila_local_valida].drop_duplicates(
         columna_documento, keep="first"
-    )["_Orden"]
+    )
+    if uuids_locales_procesados is None:
+        primeras_filas_locales = primeras_candidatas_locales["_Orden"]
+    else:
+        documentos_primero = primeras_candidatas_locales[columna_documento].astype(str)
+        primeras_filas_locales = primeras_candidatas_locales.loc[
+            ~documentos_primero.isin(uuids_locales_procesados), "_Orden"
+        ]
+        uuids_locales_procesados.update(documentos_primero.tolist())
     primera_fila_local = base["_Orden"].isin(primeras_filas_locales)
     base["ImpLocalTras_Dedup"] = base["ImpLocalTras_Original"].where(
         primera_fila_local, 0.0
@@ -2404,17 +2458,29 @@ def egresos_productos_sat(
     estatus_valido = base["Estatus_Normalizado"].isin({"activo", "vigente"})
     tiene_cruce = base["_TieneCruce"]
 
-    def contar_exclusion(mascara):
+    def contar_exclusion(mascara, nombre):
         filas = base.loc[mascara]
-        documentos = filas.loc[filas["Documento_ID"].ne(""), "Documento_ID"].nunique()
-        return int(mascara.sum()), int(documentos)
+        documentos = set(
+            filas.loc[filas["Documento_ID"].ne(""), "Documento_ID"].astype(str)
+        )
+        if conteos_documentos is None:
+            cantidad_documentos = len(documentos)
+        else:
+            vistos = conteos_documentos.setdefault(nombre, set())
+            cantidad_documentos = len(documentos - vistos)
+            vistos.update(documentos)
+        return int(mascara.sum()), int(cantidad_documentos)
 
-    filas_divisas, comprobantes_divisas = contar_exclusion(excluidas_divisas)
-    filas_ncr, comprobantes_ncr = contar_exclusion(tiene_cruce & ncr)
-    filas_cancelados, comprobantes_cancelados = contar_exclusion(
-        tiene_cruce & estatus_cancelado
+    filas_divisas, comprobantes_divisas = contar_exclusion(
+        excluidas_divisas, "divisas"
     )
-    filas_sin_cruce, comprobantes_sin_cruce = contar_exclusion(~tiene_cruce)
+    filas_ncr, comprobantes_ncr = contar_exclusion(tiene_cruce & ncr, "ncr")
+    filas_cancelados, comprobantes_cancelados = contar_exclusion(
+        tiene_cruce & estatus_cancelado, "cancelados"
+    )
+    filas_sin_cruce, comprobantes_sin_cruce = contar_exclusion(
+        ~tiene_cruce, "sin_cruce"
+    )
     documento_admisible = tiene_cruce & estatus_valido & tipo_valido
     base_valida = (
         base["Clave"].str.fullmatch(r"\d{8}")
@@ -2468,25 +2534,457 @@ def egresos_productos_sat(
         "filas_tc_dof": filas_tc_dof,
         "filas_descartadas": descartadas,
     })
+    log_df("Barrido y Visoría | Productos recibidos procesados", salida)
+    if solo_resumen:
+        resumen = _resumir_productos_sat(salida)
+        resumen.attrs.update(salida.attrs)
+        return resumen
     return salida
 
 
-def _leer_archivo_clase_sat(nombre: str, contenido) -> pd.DataFrame:
-    if isinstance(contenido, tuple):
-        dfs = []
-        for nombre_parte, bytes_parte in contenido:
-            df = leer_archivo(nombre_parte, bytes_parte)
-            log_df(f"Barrido y Visoría | Archivo leído: {nombre_parte}", df)
-            dfs.append(df)
-        resultado = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
-        log_df("Barrido y Visoría | Concatenación de archivos", resultado)
-        return resultado
-    resultado = leer_archivo(nombre, contenido)
-    log_df(f"Barrido y Visoría | Archivo leído: {nombre}", resultado)
+_COLUMNAS_EMITIDOS_PRODUCTOS_SAT = (
+    "Clave", "Clave SAT", "Fecha", "Importe", "UUID CFDI Emitido",
+    "Descuento", "Moneda", "Tipo de Cambio", "Tipo de Cambio DOF",
+    "Impuestos Trasladados", "Impuestos Retenidos",
+    "Importe Local Trasladado", "Importe Local Retenido",
+)
+_COLUMNAS_EGRESOS_PRODUCTOS_UUID = (
+    "Codigo SAT", "Clave", "Fecha y Hora", "Fecha de Emision",
+    "Fecha Emision", "Fecha", "Importe", "Descuento", "Moneda",
+    "Tipo de Cambio", "Tipo de Cambio DOF", "Impuestos Trasladados",
+    "Impuestos Retenidos", "Importe Local Trasladado",
+    "Importe Local Retenido", "UUID CFDI Recibido",
+)
+_COLUMNAS_EGRESOS_PRODUCTOS_PARTIDA = (
+    *_COLUMNAS_EGRESOS_PRODUCTOS_UUID,
+    "Partida", "RFC Emisor", "Descripcion",
+)
+_COLUMNAS_ENCABEZADOS_CLASE_SAT = (
+    "UUID", "Estatus", "Tipo Documento", "Tipo de Documento",
+    "Tipo de Comprobante", "Tipo de Cambio",
+)
+_COLUMNAS_ENCABEZADOS_PARTIDA = (
+    *_COLUMNAS_ENCABEZADOS_CLASE_SAT,
+    "Fecha y Hora", "Fecha de Emision", "Fecha Emision", "Fecha",
+    "RFC Emisor", "Moneda", "SubTotal", "Subtotal", "Total",
+)
+_ATRIBUTOS_RESUMEN_EMITIDOS = (
+    "filas_sin_cruce", "filas_ncr_excluidas", "filas_cancelados_excluidas",
+    "filas_descartadas", "filas_sin_tipo_cambio", "filas_tc_dof",
+)
+_ATRIBUTOS_RESUMEN_EGRESOS = (
+    "filas_divisas_excluidas", "comprobantes_divisas_excluidos",
+    "filas_ncr_excluidas", "comprobantes_ncr_excluidos",
+    "filas_cancelados_excluidas", "comprobantes_cancelados_excluidos",
+    "filas_sin_cruce", "comprobantes_sin_cruce",
+    "filas_sin_tipo_cambio", "filas_tc_dof", "filas_descartadas",
+)
+
+
+def _partes_archivo_clase_sat(nombre: str, contenido) -> list[tuple[str, bytes]]:
+    if isinstance(contenido, (list, tuple)):
+        partes = []
+        for parte in contenido:
+            if isinstance(parte, tuple) and len(parte) == 2:
+                nombre_parte, contenido_parte = parte
+            else:
+                nombre_parte = getattr(parte, "name", nombre)
+                contenido_parte = parte
+            partes.append((str(nombre_parte), _bytes_cacheables(contenido_parte)))
+        return partes
+    return [(nombre, _bytes_cacheables(contenido))]
+
+
+def _columnas_archivo_clase_sat(nombre: str, contenido: bytes) -> list[str]:
+    extension = Path(nombre).suffix.casefold()
+    if extension in {".parquet", ".pqt"}:
+        import pyarrow.parquet as pq
+
+        return list(pq.read_schema(io.BytesIO(contenido)).names)
+    if extension == ".csv":
+        for codificacion in ("utf-8-sig", "latin-1"):
+            try:
+                return list(pd.read_csv(
+                    io.BytesIO(contenido),
+                    sep=None,
+                    engine="python",
+                    encoding=codificacion,
+                    nrows=0,
+                ).columns)
+            except UnicodeDecodeError:
+                continue
+        raise UnicodeError(f"No se pudo leer el encabezado CSV de «{nombre}».")
+    with pd.ExcelFile(io.BytesIO(contenido)) as libro:
+        return list(pd.read_excel(libro, nrows=0).columns)
+
+
+def _unir_columnas_archivos_clase_sat(
+    partes: list[tuple[str, bytes]], columnas_objetivo
+) -> list[str]:
+    objetivos = {_norm(str(columna)) for columna in columnas_objetivo}
+    columnas = []
+    for nombre, contenido in partes:
+        for columna in _columnas_archivo_clase_sat(nombre, contenido):
+            nombre_normalizado = " ".join(str(columna).split())
+            if _norm(nombre_normalizado) in objetivos and nombre_normalizado not in columnas:
+                columnas.append(nombre_normalizado)
+    return columnas
+
+
+def _leer_archivo_clase_sat(
+    nombre: str,
+    contenido: bytes,
+    columnas_objetivo,
+    columnas_unidas: list[str] | None = None,
+) -> pd.DataFrame:
+    extension = Path(nombre).suffix.casefold()
+    if extension in {".parquet", ".pqt"}:
+        import pyarrow.parquet as pq
+
+        esquema = pq.read_schema(io.BytesIO(contenido))
+        objetivos = {_norm(str(columna)) for columna in columnas_objetivo}
+        columnas_lectura = [
+            columna for columna in esquema.names
+            if _norm(" ".join(str(columna).split())) in objetivos
+        ]
+        df = (
+            pd.read_parquet(
+                io.BytesIO(contenido),
+                columns=columnas_lectura,
+                engine="pyarrow",
+            )
+            if columnas_lectura
+            else pd.DataFrame()
+        )
+        df.columns = [" ".join(str(columna).split()) for columna in df.columns]
+        for columna in df.select_dtypes(include=["object", "string"]).columns:
+            df[columna] = df[columna].astype(str).str.strip()
+    else:
+        df = leer_archivo(nombre, contenido)
+        objetivos = {_norm(str(columna)) for columna in columnas_objetivo}
+        columnas_lectura = [
+            columna for columna in df.columns if _norm(columna) in objetivos
+        ]
+        df = df.loc[:, columnas_lectura].copy()
+
+    if columnas_unidas is not None:
+        for columna in columnas_unidas:
+            if columna not in df.columns:
+                df[columna] = np.nan
+        df = df.reindex(columns=columnas_unidas)
+    return df
+
+
+def _primera_partida_archivo_clase_sat(
+    nombre: str, contenido: bytes
+) -> float | None:
+    extension = Path(nombre).suffix.casefold()
+    if extension in {".parquet", ".pqt"}:
+        import pyarrow.parquet as pq
+
+        esquema = pq.read_schema(io.BytesIO(contenido))
+        columna = next(
+            (
+                nombre_columna for nombre_columna in esquema.names
+                if _norm(" ".join(str(nombre_columna).split())) == _norm("Partida")
+            ),
+            None,
+        )
+        if columna is None:
+            return None
+        lector = pq.ParquetFile(io.BytesIO(contenido))
+        primer_lote = next(
+            lector.iter_batches(columns=[columna], batch_size=1), None
+        )
+        if primer_lote is None or primer_lote.num_rows == 0:
+            return None
+        valor = primer_lote.column(0)[0].as_py()
+        return a_numero(pd.Series([valor])).iloc[0]
+
+    df = _leer_archivo_clase_sat(nombre, contenido, ("Partida",), ["Partida"])
+    if df.empty:
+        return None
+    columna_partida = buscar_columna(df.columns, "Partida")
+    return a_numero(df[columna_partida].iloc[:1]).iloc[0]
+
+
+def _leer_grupo_columnas_clase_sat(
+    partes: list[tuple[str, bytes]], columnas_objetivo
+) -> pd.DataFrame:
+    columnas_unidas = _unir_columnas_archivos_clase_sat(partes, columnas_objetivo)
+    dfs = []
+    for nombre, contenido in partes:
+        df = _leer_archivo_clase_sat(
+            nombre, contenido, columnas_objetivo, columnas_unidas
+        )
+        log_df(f"Barrido y Visoría | Archivo leído: {nombre}", df)
+        dfs.append(df)
+        del df
+        gc.collect()
+    resultado = (
+        pd.concat(dfs, ignore_index=True)
+        if dfs
+        else pd.DataFrame(columns=columnas_unidas)
+    )
+    log_df("Barrido y Visoría | Encabezados SAT recortados", resultado)
+    return resultado
+
+
+def _resumir_productos_sat(df: pd.DataFrame) -> pd.DataFrame:
+    columnas = ["Anio", "Clase", "Monto_MXN", "SubTotal_Neto_MXN", "Monto"]
+    if df.empty:
+        return pd.DataFrame(columns=columnas)
+    resumen = (
+        df.groupby(
+            ["Anio", "Clase"], as_index=False, sort=True, observed=True
+        )[["Monto_MXN", "SubTotal_Neto_MXN"]]
+        .sum()
+    )
+    resumen["Monto"] = resumen["Monto_MXN"]
+    resumen["Anio"] = resumen["Anio"].astype("int16")
+    resumen["Clase"] = resumen["Clase"].astype("category")
+    return resumen.loc[:, columnas]
+
+
+def _consolidar_resumenes_productos_sat(
+    resumenes: list[pd.DataFrame],
+) -> pd.DataFrame:
+    if not resumenes:
+        return _resumir_productos_sat(pd.DataFrame())
+    parciales = pd.concat(resumenes, ignore_index=True)
+    log_df("Barrido y Visoría | Concatenación de resúmenes por archivo", parciales)
+    consolidado = _resumir_productos_sat(parciales)
+    log_df("Barrido y Visoría | Resumen consolidado por Clase y año", consolidado)
+    return consolidado
+
+
+def _agregar_atributos(
+    destino: dict[str, int], origen: dict, nombres: tuple[str, ...]
+) -> None:
+    for nombre in nombres:
+        destino[nombre] = destino.get(nombre, 0) + int(origen.get(nombre, 0))
+
+
+@st.cache_data(show_spinner="Leyendo los productos emitidos…", max_entries=1, ttl=600)
+def _emitidos_productos_resumen_cache(
+    _nombre: str,
+    _contenido,
+    _nombre_encabezados: str,
+    _contenido_encabezados,
+    file_hash: str,
+    version: str,
+) -> pd.DataFrame:
+    productos = _partes_archivo_clase_sat(_nombre, _contenido)
+    encabezados_partes = _partes_archivo_clase_sat(
+        _nombre_encabezados, _contenido_encabezados
+    )
+    columnas_productos = _unir_columnas_archivos_clase_sat(
+        productos, _COLUMNAS_EMITIDOS_PRODUCTOS_SAT
+    )
+    encabezados = _leer_grupo_columnas_clase_sat(
+        encabezados_partes, _COLUMNAS_ENCABEZADOS_CLASE_SAT
+    )
+    resumenes = []
+    uuids_locales_procesados: set[str] = set()
+    atributos: dict[str, int] = {}
+    for nombre, contenido in productos:
+        df = _leer_archivo_clase_sat(
+            nombre,
+            contenido,
+            _COLUMNAS_EMITIDOS_PRODUCTOS_SAT,
+            columnas_productos,
+        )
+        log_df(f"Barrido y Visoría | Productos emitidos cargados: {nombre}", df)
+        if df.empty:
+            continue
+        procesado = emitidos_productos_sat(
+            df,
+            encabezados,
+            uuids_locales_procesados=uuids_locales_procesados,
+            incluir_detalle=False,
+            solo_resumen=True,
+        )
+        resumenes.append(procesado)
+        _agregar_atributos(atributos, procesado.attrs, _ATRIBUTOS_RESUMEN_EMITIDOS)
+        del procesado, df
+        gc.collect()
+    resultado = _consolidar_resumenes_productos_sat(resumenes)
+    resultado.attrs.update(atributos)
+    return resultado
+
+
+def _egresos_productos_por_lotes(
+    nombre: str,
+    contenido,
+    nombre_encabezados: str,
+    contenido_encabezados,
+) -> pd.DataFrame:
+    productos = _partes_archivo_clase_sat(nombre, contenido)
+    encabezados_partes = _partes_archivo_clase_sat(
+        nombre_encabezados, contenido_encabezados
+    )
+    columnas_disponibles = _unir_columnas_archivos_clase_sat(
+        productos, _COLUMNAS_EGRESOS_PRODUCTOS_PARTIDA
+    )
+    uuid_columna = buscar_columna(columnas_disponibles, "UUID CFDI Recibido")
+    modo_uuid = uuid_columna is not None
+    columnas_productos_objetivo = (
+        _COLUMNAS_EGRESOS_PRODUCTOS_UUID
+        if modo_uuid
+        else _COLUMNAS_EGRESOS_PRODUCTOS_PARTIDA
+    )
+    columnas_productos = _unir_columnas_archivos_clase_sat(
+        productos, columnas_productos_objetivo
+    )
+    columnas_encabezado_objetivo = (
+        _COLUMNAS_ENCABEZADOS_CLASE_SAT
+        if modo_uuid
+        else _COLUMNAS_ENCABEZADOS_PARTIDA
+    )
+    encabezados = _leer_grupo_columnas_clase_sat(
+        encabezados_partes, columnas_encabezado_objetivo
+    )
+
+    if not modo_uuid:
+        archivos_con_partida_inicial = True
+        for nombre_parte, contenido_parte in productos:
+            primer_valor = _primera_partida_archivo_clase_sat(
+                nombre_parte, contenido_parte
+            )
+            if primer_valor is not None and primer_valor != 1:
+                archivos_con_partida_inicial = False
+                break
+        if not archivos_con_partida_inicial:
+            dfs = []
+            for nombre_parte, contenido_parte in productos:
+                df = _leer_archivo_clase_sat(
+                    nombre_parte,
+                    contenido_parte,
+                    columnas_productos_objetivo,
+                    columnas_productos,
+                )
+                log_df(
+                    f"Barrido y Visoría | Productos recibidos cargados: {nombre_parte}",
+                    df,
+                )
+                dfs.append(df)
+                del df
+                gc.collect()
+            productos_completos = (
+                pd.concat(dfs, ignore_index=True)
+                if dfs
+                else pd.DataFrame(columns=columnas_productos)
+            )
+            log_df(
+                "Barrido y Visoría | Productos recibidos recortados para "
+                "continuidad de Partida",
+                productos_completos,
+            )
+            resultado = egresos_productos_sat(
+                productos_completos, encabezados, solo_resumen=True
+            )
+            del productos_completos, dfs
+            gc.collect()
+            return resultado
+
+    bloques: list[dict] = []
+    bloques_por_archivo: list[int] = []
+    encabezados_para_cruce = None
+    block_id_offset = 0
+    if modo_uuid:
+        bloques_por_archivo = [0] * len(productos)
+    else:
+        for nombre_parte, contenido_parte in productos:
+            df = _leer_archivo_clase_sat(
+                nombre_parte,
+                contenido_parte,
+                columnas_productos_objetivo,
+                columnas_productos,
+            )
+            log_df(
+                f"Barrido y Visoría | Productos recibidos cargados: {nombre_parte}",
+                df,
+            )
+            if df.empty:
+                bloques_por_archivo.append(0)
+                del df
+                gc.collect()
+                continue
+            preprocesados = egresos_productos_sat(
+                df,
+                encabezados,
+                block_id_offset=block_id_offset,
+                solo_bloques=True,
+            )
+            bloques_archivo, encabezados_archivo = preprocesados
+            bloques.extend(bloques_archivo)
+            bloques_por_archivo.append(len(bloques_archivo))
+            block_id_offset += len(bloques_archivo)
+            encabezados_para_cruce = encabezados_archivo
+            del preprocesados, bloques_archivo, encabezados_archivo, df
+            gc.collect()
+
+    asignaciones_bloques = (
+        _emparejar_bloques_egresos(bloques, encabezados_para_cruce)
+        if not modo_uuid and encabezados_para_cruce is not None
+        else None
+    )
+    del bloques, encabezados_para_cruce
+    gc.collect()
+    resumenes = []
+    atributos: dict[str, int] = {}
+    uuids_locales_procesados: set[str] = set()
+    conteos_documentos: dict[str, set[str]] = {}
+    block_id_offset = 0
+    for (nombre_parte, contenido_parte), cantidad_bloques in zip(
+        productos, bloques_por_archivo
+    ):
+        df = _leer_archivo_clase_sat(
+            nombre_parte,
+            contenido_parte,
+            columnas_productos_objetivo,
+            columnas_productos,
+        )
+        log_df(f"Barrido y Visoría | Productos recibidos cargados: {nombre_parte}", df)
+        if df.empty:
+            block_id_offset += cantidad_bloques
+            del df
+            gc.collect()
+            continue
+        procesado = egresos_productos_sat(
+            df,
+            encabezados,
+            uuids_locales_procesados=uuids_locales_procesados,
+            conteos_documentos=conteos_documentos,
+            block_id_offset=block_id_offset,
+            asignaciones_bloques=asignaciones_bloques,
+            solo_resumen=True,
+        )
+        resumenes.append(procesado)
+        _agregar_atributos(atributos, procesado.attrs, _ATRIBUTOS_RESUMEN_EGRESOS)
+        atributos["modo_cruce"] = procesado.attrs.get("modo_cruce")
+        block_id_offset += cantidad_bloques
+        del procesado, df
+        gc.collect()
+    resultado = _consolidar_resumenes_productos_sat(resumenes)
+    resultado.attrs.update(atributos)
     return resultado
 
 
 @st.cache_data(show_spinner="Procesando productos recibidos…", max_entries=1, ttl=600)
+def _egresos_productos_resumen_cache(
+    _nombre: str,
+    _contenido,
+    _nombre_encabezados: str,
+    _contenido_encabezados,
+    file_hash: str,
+    version: str,
+) -> pd.DataFrame:
+    return _egresos_productos_por_lotes(
+        _nombre, _contenido, _nombre_encabezados, _contenido_encabezados
+    )
+
+
 def _egresos_productos_cache(
     nombre: str,
     contenido,
@@ -2494,17 +2992,41 @@ def _egresos_productos_cache(
     contenido_encabezados,
     version: str,
 ) -> pd.DataFrame:
-    return egresos_productos_sat(
-        _leer_archivo_clase_sat(nombre, contenido),
-        _leer_archivo_clase_sat(nombre_encabezados, contenido_encabezados),
+    archivos, file_hash = _preparar_archivos_cache(
+        (nombre, contenido),
+        (nombre_encabezados, contenido_encabezados),
+    )
+    (nombre_productos, contenido_productos), (
+        nombre_base, contenido_base
+    ) = archivos
+    return _egresos_productos_resumen_cache(
+        nombre_productos,
+        contenido_productos,
+        nombre_base,
+        contenido_base,
+        file_hash,
+        version,
+    )
+
+
+def _clasificar_base_clase_sat(
+    nombre: str, contenido: bytes, version: str
+) -> str | None:
+    bytes_contenido = _bytes_cacheables(contenido)
+    file_hash = hashlib.sha256(bytes_contenido).hexdigest()
+    return _clasificar_base_clase_sat_cache(
+        nombre, bytes_contenido, file_hash, version
     )
 
 
 @st.cache_data(show_spinner=False, max_entries=8, ttl=600)
-def _clasificar_base_clase_sat(
-    nombre: str, contenido: bytes, version: str
+def _clasificar_base_clase_sat_cache(
+    _nombre: str, _contenido: bytes, file_hash: str, version: str
 ) -> str | None:
-    columnas = {_norm(str(columna)) for columna in leer_archivo(nombre, contenido).columns}
+    columnas = {
+        _norm(str(columna))
+        for columna in _columnas_archivo_clase_sat(_nombre, _contenido)
+    }
     es_encabezados = (
         {"uuid", "estatus"}.issubset(columnas)
         and bool({"total", "total mxn tc"} & columnas)
@@ -2530,6 +3052,11 @@ def _clasificar_base_clase_sat(
     if es_egresos:
         return "egresos"
     return None
+
+
+_emitidos_productos_cache.clear = _emitidos_productos_resumen_cache.clear
+_egresos_productos_cache.clear = _egresos_productos_resumen_cache.clear
+_clasificar_base_clase_sat.clear = _clasificar_base_clase_sat_cache.clear
 
 
 @st.cache_data(show_spinner="Leyendo el catálogo oficial del SAT…", max_entries=1)

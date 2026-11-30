@@ -1,10 +1,16 @@
+from io import BytesIO
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 
 from core.finance_logic import facturas_a_mxn, excluir_cfdis_divisas_emitidos
 from core.loader import (
+    _egresos_productos_cache,
+    _emitidos_productos_cache,
+    _leer_archivo_clase_sat,
+    _resumir_productos_sat,
     _anual_ppd_cache,
     _concentracion_cache,
     _clasificar_base_clase_sat,
@@ -18,6 +24,190 @@ from core.loader import (
 
 
 class CurrencyConversionTests(unittest.TestCase):
+    @staticmethod
+    def _parquet_bytes(df):
+        archivo = BytesIO()
+        df.to_parquet(archivo, index=False)
+        return archivo.getvalue()
+
+    def test_parquet_reader_passes_only_requested_columns_to_pandas(self):
+        source = pd.DataFrame({
+            "UUID CFDI Emitido": ["A"],
+            "Clave SAT": ["10101010"],
+            "Fecha": ["2025-01-01"],
+            "Importe": [100],
+            "Unused": ["not loaded"],
+        })
+        original_read_parquet = pd.read_parquet
+        with patch(
+            "core.loader.pd.read_parquet", wraps=original_read_parquet
+        ) as read_parquet:
+            result = _leer_archivo_clase_sat(
+                "productos.parquet",
+                self._parquet_bytes(source),
+                ("UUID CFDI Emitido", "Clave SAT", "Fecha", "Importe"),
+            )
+
+        self.assertEqual(
+            read_parquet.call_args.kwargs["columns"],
+            ["UUID CFDI Emitido", "Clave SAT", "Fecha", "Importe"],
+        )
+        self.assertEqual(
+            result.columns.tolist(),
+            ["UUID CFDI Emitido", "Clave SAT", "Fecha", "Importe"],
+        )
+
+    def test_issued_parquet_batches_match_full_processing_and_deduplicate_local_tax(self):
+        headers = pd.DataFrame({
+            "UUID": ["A", "B"],
+            "Estatus": ["Activo", "Activo"],
+            "Tipo Documento": ["Factura", "Factura"],
+            "Tipo de Cambio": [1, 1],
+            "Unused header field": ["x", "y"],
+        })
+        first = pd.DataFrame({
+            "UUID CFDI Emitido": ["A"],
+            "Clave SAT": ["10101010"],
+            "Fecha": ["2025-01-01"],
+            "Importe": [100],
+            "Importe Local Trasladado": [5],
+            "Impuestos Trasladados": [16],
+            "Impuestos Retenidos": [0],
+            "Unused product field": ["large but irrelevant"],
+        })
+        second = pd.DataFrame({
+            "UUID CFDI Emitido": ["A", "B"],
+            "Clave SAT": ["10101010", "20251010"],
+            "Fecha": ["2025-01-02", "2025-02-01"],
+            "Importe": [200, 300],
+            "Importe Local Trasladado": [7, 0],
+            "Impuestos Trasladados": [32, 48],
+            "Impuestos Retenidos": [0, 0],
+            "Unused product field": ["x", "y"],
+        })
+
+        resultado = _emitidos_productos_cache(
+            "productos.parquet",
+            (
+                ("productos-1.parquet", self._parquet_bytes(first)),
+                ("productos-2.parquet", self._parquet_bytes(second)),
+            ),
+            "encabezados.parquet",
+            self._parquet_bytes(headers),
+            "test-version",
+        )
+        referencia = _resumir_productos_sat(
+            emitidos_productos_sat(
+                pd.concat([first, second], ignore_index=True),
+                headers,
+                incluir_detalle=False,
+            )
+        )
+
+        pd.testing.assert_frame_equal(resultado, referencia, check_dtype=False)
+
+    def test_received_parquet_batches_preserve_uuid_cross_and_summary_attributes(self):
+        headers = pd.DataFrame({
+            "UUID": ["R1", "R2"],
+            "Estatus": ["Activo", "Activo"],
+            "Tipo Documento": ["Factura", "Factura"],
+            "Tipo de Cambio": [20, 1],
+            "Unused header field": ["x", "y"],
+        })
+        first = pd.DataFrame({
+            "UUID CFDI Recibido": ["R1"],
+            "Codigo SAT": ["10101010"],
+            "Fecha": ["2025-01-01"],
+            "Importe": [100],
+            "Moneda": ["USD"],
+            "Tipo de Cambio": [0],
+            "Impuestos Trasladados": [10],
+            "Impuestos Retenidos": [0],
+            "Importe Local Trasladado": [3],
+            "Unused product field": ["x"],
+        })
+        second = pd.DataFrame({
+            "UUID CFDI Recibido": ["R1", "R2"],
+            "Codigo SAT": ["10101010", "20251010"],
+            "Fecha": ["2025-01-02", "2025-02-01"],
+            "Importe": [50, 200],
+            "Moneda": ["USD", "MXN"],
+            "Tipo de Cambio": [0, 0],
+            "Impuestos Trasladados": [5, 32],
+            "Impuestos Retenidos": [0, 0],
+            "Importe Local Trasladado": [7, 0],
+            "Unused product field": ["y", "z"],
+        })
+
+        resultado = _egresos_productos_cache(
+            "productos-recibidos.parquet",
+            (
+                ("productos-recibidos-1.parquet", self._parquet_bytes(first)),
+                ("productos-recibidos-2.parquet", self._parquet_bytes(second)),
+            ),
+            "encabezados-recibidos.parquet",
+            self._parquet_bytes(headers),
+            "test-version",
+        )
+        referencia = _resumir_productos_sat(
+            egresos_productos_sat(
+                pd.concat([first, second], ignore_index=True), headers
+            )
+        )
+
+        pd.testing.assert_frame_equal(resultado, referencia, check_dtype=False)
+        self.assertEqual(resultado.attrs["filas_sin_cruce"], 0)
+        self.assertEqual(resultado.attrs["comprobantes_sin_cruce"], 0)
+
+    def test_received_parquet_partida_batch_keeps_cross_file_continuations(self):
+        headers = pd.DataFrame({
+            "UUID": ["R1"],
+            "Estatus": ["Activo"],
+            "Tipo Documento": ["Factura"],
+            "Tipo de Cambio": [1],
+            "Fecha": ["2025-01-01"],
+            "RFC Emisor": ["SUP"],
+            "Moneda": ["MXN"],
+            "SubTotal": [200],
+            "Total": [220],
+        })
+        first = pd.DataFrame({
+            "Codigo SAT": ["10101010"],
+            "Fecha": ["2025-01-01"],
+            "RFC Emisor": ["SUP"],
+            "Importe": [100],
+            "Moneda": ["MXN"],
+            "Impuestos Trasladados": [10],
+            "Impuestos Retenidos": [0],
+            "Partida": [1],
+        })
+        second = pd.DataFrame({
+            "Codigo SAT": ["10101010"],
+            "Fecha": ["2025-01-01"],
+            "RFC Emisor": ["SUP"],
+            "Importe": [100],
+            "Moneda": ["MXN"],
+            "Impuestos Trasladados": [10],
+            "Impuestos Retenidos": [0],
+            "Partida": [2],
+        })
+
+        resultado = _egresos_productos_cache(
+            "productos-recibidos.parquet",
+            (
+                ("productos-recibidos-1.parquet", self._parquet_bytes(first)),
+                ("productos-recibidos-2.parquet", self._parquet_bytes(second)),
+            ),
+            "encabezados-recibidos.parquet",
+            self._parquet_bytes(headers),
+            "test-version",
+        )
+        referencia = _resumir_productos_sat(
+            egresos_productos_sat(pd.concat([first, second], ignore_index=True), headers)
+        )
+
+        pd.testing.assert_frame_equal(resultado, referencia, check_dtype=False)
+
     def test_product_exchange_rate_priority_and_mxn_default(self):
         factor, usa_dof = _factor_mxn_productos(
             pd.Series(["", "USD", "USD", "USD", "USD"]),
