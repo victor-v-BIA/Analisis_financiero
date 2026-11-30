@@ -834,7 +834,7 @@ def fig_tc_fix_vs_facturado(d: pd.DataFrame, serie_fix: pd.Series | None, moneda
         color = PALETA_BUMP[i % len(PALETA_BUMP)]
         spread = [("sin referencia" if pd.isna(v) else f"{v * 100:+.2f} ¢ ({p:+.2f}%)") for v, p in zip(g["Spread_MXN"], g["Spread_Pct"])]
         fig.add_trace(go.Scatter(
-            x=g["Fecha_Operacion"], y=g["TC_Facturado"], name=str(_nombre_abreviado(inst)).upper(), mode="lines+markers", line=dict(color=color, width=2), marker=dict(color=color, size=8),
+            x=g["Fecha_Operacion"], y=g["TC_Facturado"], name=str(_nombre_abreviado(inst)).upper(), mode="lines", line=dict(color=color, width=2),
             customdata=np.column_stack([g["Monto_Divisa"].map(lambda v: f"{v:,.2f}"), g["Num_Orden"].fillna("s/d"), spread, g["Importe_MXN"].map(_mxn_2d), [inst] * len(g)]),
             hovertemplate=("<b>%{customdata[4]}</b><br>Operación: %{x|%d/%m/%Y}<br>TC facturado: %{y:.4f}<br>Cantidad: %{customdata[0]} " + moneda
                            + "<br>Importe: %{customdata[3]}<br>Orden: %{customdata[1]}<br>Spread vs referencia: %{customdata[2]}<extra></extra>")))

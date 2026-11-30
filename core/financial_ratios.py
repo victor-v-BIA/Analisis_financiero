@@ -142,7 +142,7 @@ def _normalizar_tabla_razones(tabla: pd.DataFrame) -> pd.DataFrame:
     return resultado
 
 
-@st.cache_data(show_spinner=False, max_entries=4)
+@st.cache_data(show_spinner=False, max_entries=4, ttl=600)
 def _razones_cache(nombre: str, contenido: bytes, version: str) -> pd.DataFrame:
     extension = nombre.lower().rsplit(".", 1)[-1] if "." in nombre else ""
     if extension == "csv":

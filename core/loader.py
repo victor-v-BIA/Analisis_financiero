@@ -37,9 +37,82 @@ def _datos_archivo_cache(archivo) -> tuple[str, bytes | tuple[tuple[str, bytes],
     return nombre, contenido
 
 
+def _bytes_cacheables(archivo) -> bytes:
+    if hasattr(archivo, "descargar"):
+        archivo = archivo.descargar()
+    elif hasattr(archivo, "getvalue") and not isinstance(archivo, bytes):
+        archivo = archivo.getvalue()
+    if isinstance(archivo, (bytes, bytearray, memoryview)):
+        return bytes(archivo)
+    raise TypeError("El contenido del archivo debe ser bytes.")
+
+
+def _normalizar_contenido_cache(nombre: str, contenido) -> tuple[bytes | list[_ArchivoMem], str]:
+    if hasattr(contenido, "descargar"):
+        contenido = contenido.descargar()
+    elif hasattr(contenido, "getvalue") and not isinstance(contenido, bytes):
+        contenido = contenido.getvalue()
+
+    huella = hashlib.sha256()
+
+    def agregar_texto(texto: str) -> None:
+        valor = texto.encode("utf-8")
+        huella.update(len(valor).to_bytes(8, "big"))
+        huella.update(valor)
+
+    agregar_texto(nombre)
+    if isinstance(contenido, (bytes, bytearray, memoryview)):
+        contenido_bytes = bytes(contenido)
+        huella.update(b"file")
+        huella.update(len(contenido_bytes).to_bytes(8, "big"))
+        huella.update(contenido_bytes)
+        return contenido_bytes, huella.hexdigest()
+
+    if isinstance(contenido, (list, tuple)):
+        huella.update(b"group")
+        normalizados = []
+        for parte in contenido:
+            if (
+                isinstance(parte, tuple)
+                and len(parte) == 2
+                and isinstance(parte[0], str)
+            ):
+                nombre_parte, contenido_parte = parte
+            else:
+                nombre_parte = getattr(parte, "name", nombre)
+                contenido_parte = parte
+            contenido_bytes = _bytes_cacheables(contenido_parte)
+            agregar_texto(nombre_parte)
+            huella.update(len(contenido_bytes).to_bytes(8, "big"))
+            huella.update(contenido_bytes)
+            normalizados.append(_ArchivoMem(nombre_parte, contenido_bytes))
+        return normalizados, huella.hexdigest()
+
+    raise TypeError("El contenido del archivo debe ser bytes o un grupo de archivos.")
+
+
+def _preparar_archivos_cache(*archivos):
+    normalizados = []
+    firma = hashlib.sha256()
+    for archivo in archivos:
+        if archivo is None:
+            firma.update(b"\x00")
+            normalizados.append(None)
+            continue
+        if not isinstance(archivo, (tuple, list)) or len(archivo) != 2:
+            raise TypeError("Cada archivo debe ser un par (nombre, contenido).")
+        nombre, contenido = archivo
+        contenido_normalizado, huella = _normalizar_contenido_cache(nombre, contenido)
+        firma.update(b"\x01")
+        firma.update(bytes.fromhex(huella))
+        normalizados.append((nombre, contenido_normalizado))
+    return normalizados, firma.hexdigest()
+
+
 def cargar_base(uploaded_file) -> pd.DataFrame:
     """Lector universal que delega a la función con caché."""
-    return _cargar_base_cache(uploaded_file.name, uploaded_file.getvalue(), CODIGO_VERSION)
+    nombre, contenido = _datos_archivo_cache(uploaded_file)
+    return _cargar_base_cache(nombre, contenido, CODIGO_VERSION)
 
 
 
@@ -112,6 +185,32 @@ def leer_archivo(nombre: str, contenido) -> pd.DataFrame:
             cols_a_leer = [c for c in df_dummy.columns if es_columna_util(c)]
             return pd.read_excel(xls, usecols=cols_a_leer)
 
+    def leer_csv_filtrado(bytes_csv: bytes, encoding: str) -> pd.DataFrame:
+        try:
+            return pd.read_csv(
+                io.BytesIO(bytes_csv),
+                sep=None,
+                engine="python",
+                encoding=encoding,
+                usecols=es_columna_util,
+            )
+        except ValueError:
+            columnas = pd.read_csv(
+                io.BytesIO(bytes_csv),
+                sep=None,
+                engine="python",
+                encoding=encoding,
+                nrows=0,
+            ).columns
+            cols_a_leer = [col for col in columnas if es_columna_util(col)]
+            return pd.read_csv(
+                io.BytesIO(bytes_csv),
+                sep=None,
+                engine="python",
+                encoding=encoding,
+                usecols=cols_a_leer,
+            )
+
     # 2. LECTURA QUIRÚRGICA
     if nombre_lower.endswith((".parquet", ".pqt")):
         import pyarrow.parquet as pq
@@ -150,16 +249,10 @@ def leer_archivo(nombre: str, contenido) -> pd.DataFrame:
     else:
         for codificacion in ("utf-8-sig", "latin-1"):
             try:
-                df = pd.read_csv(io.BytesIO(contenido), sep=None, engine="python", 
-                                 encoding=codificacion, usecols=es_columna_util)
+                df = leer_csv_filtrado(contenido, codificacion)
                 break
             except UnicodeDecodeError:
                 continue
-            except ValueError:
-                df = pd.read_csv(io.BytesIO(contenido), sep=None, engine="python", encoding=codificacion)
-                cols_ok = [c for c in df.columns if es_columna_util(c)]
-                df = df[cols_ok]
-                break
 
     # 2.5 Destruimos los megabytes crudos en cuanto Pandas crea la pequeña tabla útil
     if isinstance(contenido, bytes):
@@ -871,7 +964,7 @@ def _cargar_bases_economicas(lado: str) -> dict:
 # FUNCIONES CON @st.cache_data
 # ============================================
 
-@st.cache_data(show_spinner="Leyendo base...")
+@st.cache_data(show_spinner="Leyendo base...", max_entries=2, ttl=600)
 def _procesar_archivo_economico(nombre: str, contenido: bytes, version: str) -> dict:
     """Clasifica por contenido un archivo económico como ITAEE, INPP, INPC o TIIE.
     Devuelve {'tipo': str | None, 'series': {nombre de la serie: {año: valor}}}."""
@@ -886,54 +979,84 @@ def _procesar_archivo_economico(nombre: str, contenido: bytes, version: str) -> 
                 return {"tipo": tipo, "series": series}
     return {"tipo": None, "series": {}}
 
-@st.cache_data(show_spinner="Procesando facturas…", max_entries=2)
+@st.cache_data(show_spinner="Procesando facturas…", max_entries=2, ttl=600)
 def _facturas_cache_procesar(nombre: str, _contenido, version: str, huella_contenido: str):
     return leer_facturas(nombre, _contenido)
 
 
 def _facturas_cache(nombre: str, contenido, version: str):
-    if isinstance(contenido, list):
-        partes = []
-        huella = hashlib.sha256()
-        for archivo in contenido:
-            if hasattr(archivo, "descargar"):
-                bytes_archivo = archivo.descargar()
-            elif hasattr(archivo, "getvalue"):
-                bytes_archivo = archivo.getvalue()
-            else:
-                bytes_archivo = archivo
-            nombre_archivo = archivo.name if hasattr(archivo, "name") else nombre
-            huella.update(nombre_archivo.encode("utf-8"))
-            huella.update(hashlib.sha256(bytes_archivo).digest())
-            partes.append(_ArchivoMem(nombre_archivo, bytes_archivo))
-        contenido = partes
-        huella_contenido = huella.hexdigest()
-    else:
-        huella_contenido = hashlib.sha256(contenido).hexdigest()
+    contenido_normalizado, huella = _normalizar_contenido_cache(nombre, contenido)
+    return _facturas_cache_procesar(
+        nombre, contenido_normalizado, version, huella
+    )
 
-    return _facturas_cache_procesar(nombre, contenido, version, huella_contenido)
-
-@st.cache_data(show_spinner="Procesando facturación recibida…", max_entries=2)
-def _facturas_egresos_cache(nombre: str, _contenido: bytes, version: str):
+@st.cache_data(show_spinner="Procesando facturación recibida…", max_entries=2, ttl=600)
+def _facturas_egresos_cache_data(
+    nombre: str, _contenido, version: str, huella_contenido: str
+):
     return leer_facturas_egresos(nombre, _contenido)
 
-@st.cache_data(show_spinner="Procesando complementos de pago…", max_entries=2)
-def _complementos_cache(nombre: str, _contenido: bytes, version: str):
+
+def _facturas_egresos_cache(nombre: str, contenido, version: str):
+    contenido_normalizado, huella = _normalizar_contenido_cache(nombre, contenido)
+    return _facturas_egresos_cache_data(
+        nombre, contenido_normalizado, version, huella
+    )
+
+
+@st.cache_data(show_spinner="Procesando complementos de pago…", max_entries=2, ttl=600)
+def _complementos_cache_data(
+    nombre: str, _contenido, version: str, huella_contenido: str
+):
     return leer_complementos(nombre, _contenido)
 
-@st.cache_data(show_spinner=False, max_entries=5)
-def _columnas_archivo(nombre: str, _contenido: bytes, version: str) -> list[str]:
+
+def _complementos_cache(nombre: str, contenido, version: str):
+    contenido_normalizado, huella = _normalizar_contenido_cache(nombre, contenido)
+    return _complementos_cache_data(
+        nombre, contenido_normalizado, version, huella
+    )
+
+
+@st.cache_data(show_spinner=False, max_entries=5, ttl=600)
+def _columnas_archivo_cache(
+    nombre: str, _contenido, version: str, huella_contenido: str
+) -> list[str]:
     return list(leer_archivo(nombre, _contenido).columns)
 
-@st.cache_data(show_spinner="Procesando bases CFDI...", max_entries=2)
-def _cargar_base_cache(nombre: str, _contenido: bytes, version: str) -> pd.DataFrame:
-    log_paso("Inicio de lectura y procesamiento de archivo")
+
+def _columnas_archivo(nombre: str, contenido, version: str) -> list[str]:
+    contenido_normalizado, huella = _normalizar_contenido_cache(nombre, contenido)
+    return _columnas_archivo_cache(
+        nombre, contenido_normalizado, version, huella
+    )
+
+
+@st.cache_data(show_spinner="Procesando bases CFDI...", max_entries=5, ttl=600)
+def _cargar_base_cache_data(
+    nombre: str, _contenido, version: str, huella_contenido: str
+) -> pd.DataFrame:
+    log_paso(
+        f"Inicio de lectura y procesamiento de archivo | ID: {huella_contenido[:12]}"
+    )
     resultado = leer_archivo(nombre, _contenido)
-    log_paso("Fin de lectura y procesamiento de archivo")
+    log_paso(
+        f"Fin de lectura y procesamiento de archivo | ID: {huella_contenido[:12]}"
+    )
     return resultado
 
-@st.cache_data(show_spinner=False)
-def _anios_analisis_cache(fac_ing, fac_egr, version: str) -> tuple:
+
+def _cargar_base_cache(nombre: str, contenido, version: str) -> pd.DataFrame:
+    contenido_normalizado, huella = _normalizar_contenido_cache(nombre, contenido)
+    return _cargar_base_cache_data(
+        nombre, contenido_normalizado, version, huella
+    )
+
+
+@st.cache_data(show_spinner=False, max_entries=2, ttl=600)
+def _anios_analisis_cache_data(
+    _fac_ing, _fac_egr, huella_archivos: str, version: str
+) -> tuple:
     """`obtener_anios_analisis` sobre las facturas de Emitidos (Ingresos) y Recibidos (Egresos), en caché."""
     def leer(lector, archivo):
         if archivo is None:
@@ -942,24 +1065,65 @@ def _anios_analisis_cache(fac_ing, fac_egr, version: str) -> tuple:
             return lector(archivo[0], archivo[1], version)[0]
         except KeyError:
             return None
-    return tuple(obtener_anios_analisis(leer(_facturas_cache, fac_ing), leer(_facturas_egresos_cache, fac_egr)))
+    return tuple(obtener_anios_analisis(
+        leer(_facturas_cache, _fac_ing),
+        leer(_facturas_egresos_cache, _fac_egr),
+    ))
 
-@st.cache_data(show_spinner="Procesando bases CFDI...")
-def _anual_ppd_cache(lado: str, fac: tuple, rep: tuple, anios: tuple, version: str):
+
+def _anios_analisis_cache(fac_ing, fac_egr, version: str) -> tuple:
+    archivos, huella_archivos = _preparar_archivos_cache(fac_ing, fac_egr)
+    return _anios_analisis_cache_data(
+        archivos[0], archivos[1], huella_archivos, version
+    )
+
+
+setattr(_anios_analisis_cache, "clear", _anios_analisis_cache_data.clear)
+
+
+@st.cache_data(show_spinner="Procesando bases CFDI...", max_entries=2, ttl=600)
+def _anual_ppd_cache_data(
+    lado: str,
+    _fac: tuple,
+    _rep: tuple,
+    huella_archivos: str,
+    anios: tuple,
+    version: str,
+):
     """Sección 1: `anual_ppd_clientes` / `anual_ppd_proveedores` en caché -> (DataFrame | None, motivo | None)."""
     from core.finance_logic import anual_ppd_clientes, anual_ppd_proveedores
 
     calculo = anual_ppd_clientes if lado == "clientes" else anual_ppd_proveedores
     try:
-        return calculo(_ArchivoMem(*fac), _ArchivoMem(*rep), anios), None
+        return calculo(_ArchivoMem(*_fac), _ArchivoMem(*_rep), anios), None
     except KeyError as e:
         return None, e.args[0]
 
 
-@st.cache_data(show_spinner="Procesando bases CFDI...")
-def _balance_cache(_fac_ing: tuple, _pago_ing: tuple, _fac_egr: tuple, _pago_egr: tuple, _nomina: tuple,
-                   _productos: tuple | None, productos_cache_key: tuple | None,
-                   anios: tuple, version: str) -> dict:
+def _anual_ppd_cache(
+    lado: str, fac: tuple, rep: tuple, anios: tuple, version: str
+):
+    archivos, huella_archivos = _preparar_archivos_cache(fac, rep)
+    return _anual_ppd_cache_data(
+        lado, archivos[0], archivos[1], huella_archivos, anios, version
+    )
+
+
+setattr(_anual_ppd_cache, "clear", _anual_ppd_cache_data.clear)
+
+
+@st.cache_data(show_spinner="Procesando bases CFDI...", max_entries=1, ttl=600)
+def _balance_cache_data(
+    _fac_ing: tuple,
+    _pago_ing: tuple,
+    _fac_egr: tuple,
+    _pago_egr: tuple,
+    _nomina: tuple,
+    _productos: tuple | None,
+    huella_archivos: str,
+    anios: tuple,
+    version: str,
+) -> dict:
     """Sección 2: carga de las 5 bases, complementos mensuales (`rep_mensual_*`) y `_balance_documental_mensual`, todo
     en caché (el cambio de radio/selector no recalcula nada)."""
     from core.finance_logic import (excluir_cfdis_divisas, rep_mensual_clientes, rep_mensual_proveedores,
@@ -976,12 +1140,7 @@ def _balance_cache(_fac_ing: tuple, _pago_ing: tuple, _fac_egr: tuple, _pago_egr
     if _productos is not None:
         facturas_egr, _ = leer_facturas_egresos(f_fe.name, f_fe.getvalue())
         nombre_productos, contenido_productos = _productos
-        if isinstance(contenido_productos, tuple):
-            productos = pd.concat(
-                [leer_archivo(nombre, contenido) for nombre, contenido in contenido_productos],
-                ignore_index=True,)
-        else:
-            productos = leer_archivo(nombre_productos, contenido_productos)
+        productos = leer_archivo(nombre_productos, contenido_productos)
         _, uuids_divisas, estadisticas_divisas = excluir_cfdis_divisas(facturas_egr, productos)
         if uuids_divisas:
             columna_uuid = buscar_columna(df_fac_egr.columns, "UUID")
@@ -1015,8 +1174,43 @@ def _balance_cache(_fac_ing: tuple, _pago_ing: tuple, _fac_egr: tuple, _pago_egr
     return balance
 
 
-@st.cache_data(show_spinner="Procesando bases CFDI...")
-def _tiempos_cache(lado: str, _fac: tuple, _pagos: tuple, anios: tuple, freq: str, version: str) -> pd.DataFrame:
+def _balance_cache(
+    fac_ing: tuple,
+    pago_ing: tuple,
+    fac_egr: tuple,
+    pago_egr: tuple,
+    nomina: tuple,
+    productos: tuple | None,
+    productos_cache_key: tuple | None,
+    anios: tuple,
+    version: str,
+) -> dict:
+    archivos, huella_archivos = _preparar_archivos_cache(
+        fac_ing, pago_ing, fac_egr, pago_egr, nomina, productos
+    )
+    if productos_cache_key is not None and productos_cache_key is not productos:
+        _, huella_key = _preparar_archivos_cache(productos_cache_key)
+        huella_archivos = hashlib.sha256(
+            (huella_archivos + huella_key).encode("ascii")
+        ).hexdigest()
+    return _balance_cache_data(
+        *archivos,
+        huella_archivos,
+        anios,
+        version,
+    )
+
+
+@st.cache_data(show_spinner="Procesando bases CFDI...", max_entries=4, ttl=600)
+def _tiempos_cache_data(
+    lado: str,
+    _fac: tuple,
+    _pagos: tuple,
+    huella_archivos: str,
+    anios: tuple,
+    freq: str,
+    version: str,
+) -> pd.DataFrame:
     """Sección 4: `_tiempos_por_periodo` en caché (Egresos con los nombres canónicos de columna, como antes), por Año (`freq='Y'`) o
     por Año-Mes (`freq='M'`), limitado a los años de la ventana `anios` y con la línea de tiempo CONTINUA (del primer al último
     periodo con datos; los intermedios sin aplicaciones quedan con NaN, nunca con 0)."""
@@ -1035,13 +1229,24 @@ def _tiempos_cache(lado: str, _fac: tuple, _pagos: tuple, anios: tuple, freq: st
     return filtrado
 
 
-@st.cache_data(show_spinner="Procesando bases CFDI...")
-def _concentracion_cache(fac: tuple, anios: tuple, version: str) -> dict:
+def _tiempos_cache(
+    lado: str, fac: tuple, pagos: tuple, anios: tuple, freq: str, version: str
+) -> pd.DataFrame:
+    archivos, huella_archivos = _preparar_archivos_cache(fac, pagos)
+    return _tiempos_cache_data(
+        lado, archivos[0], archivos[1], huella_archivos, anios, freq, version
+    )
+
+
+@st.cache_data(show_spinner="Procesando bases CFDI...", max_entries=1, ttl=600)
+def _concentracion_cache_data(
+    _fac: tuple, huella_archivo: str, anios: tuple, version: str
+) -> dict:
     """Sección 5: importes por cliente (RFC Receptor) de la Facturación Emitida Total, en caché. Devuelve un dict con
     `motivo` (str | None), `sin_cliente` (bool) y, si hay datos, `agrupa_por_rfc`, `por_cliente` (Serie descendente),
     `total_general`, `fact_emitida_total` y `nombre_por_id`."""
     try:
-        facturas, _ = _facturas_cache(fac[0], fac[1], version)
+        facturas, _ = _facturas_cache(_fac[0], _fac[1], version)
         facturas, _ = excluir_años_incompletos(facturas, "Fecha", "Facturas", anios)
     except KeyError as e:
         return {"motivo": e.args[0], "sin_cliente": False}
@@ -1069,13 +1274,25 @@ def _concentracion_cache(fac: tuple, anios: tuple, version: str) -> dict:
             "nombre_por_id": nombre_por_id}
 
 
-@st.cache_data(show_spinner="Procesando bases CFDI...")
-def _resumen_sf_cache(fac: tuple, anios: tuple, version: str) -> dict:
+def _concentracion_cache(fac: tuple, anios: tuple, version: str) -> dict:
+    archivos, huella_archivo = _preparar_archivos_cache(fac)
+    return _concentracion_cache_data(
+        archivos[0], huella_archivo, anios, version
+    )
+
+
+setattr(_concentracion_cache, "clear", _concentracion_cache_data.clear)
+
+
+@st.cache_data(show_spinner="Procesando bases CFDI...", max_entries=2, ttl=600)
+def _resumen_sf_cache_data(
+    _fac: tuple, huella_archivo: str, anios: tuple, version: str
+) -> dict:
     """Sección 6: base de facturación emitida y años analizables, en caché. `motivo` (str | None; no se pudo leer la
     base), `vacia`, `anios` (descendente) y `defecto` (último año con periodo anterior comparable)."""
     from core.finance_logic import _base_facturacion_emitida, _clientes_sin_facturacion
 
-    base, motivo = _base_facturacion_emitida(_ArchivoMem(*fac), anios)
+    base, motivo = _base_facturacion_emitida(_ArchivoMem(*_fac), anios)
     if base is None:
         return {"motivo": motivo, "vacia": False, "anios": [], "defecto": None}
     if base.empty:
@@ -1085,16 +1302,51 @@ def _resumen_sf_cache(fac: tuple, anios: tuple, version: str) -> dict:
     return {"motivo": None, "vacia": False, "anios": anios, "defecto": defecto}
 
 
-@st.cache_data(show_spinner="Procesando bases CFDI...")
-def _res_sf_cache(fac: tuple, anio: int, anios: tuple, version: str) -> dict:
+def _resumen_sf_cache(fac: tuple, anios: tuple, version: str) -> dict:
+    archivos, huella_archivo = _preparar_archivos_cache(fac)
+    return _resumen_sf_cache_data(
+        archivos[0], huella_archivo, anios, version
+    )
+
+
+setattr(_resumen_sf_cache, "clear", _resumen_sf_cache_data.clear)
+
+
+@st.cache_data(show_spinner="Procesando bases CFDI...", max_entries=2, ttl=600)
+def _res_sf_cache_data(
+    _fac: tuple,
+    huella_archivo: str,
+    anio: int,
+    anios: tuple,
+    version: str,
+) -> dict:
     """Sección 6: `_clientes_sin_facturacion` del año elegido, en caché."""
     from core.finance_logic import _base_facturacion_emitida, _clientes_sin_facturacion
 
-    base, _ = _base_facturacion_emitida(_ArchivoMem(*fac), anios)
+    base, _ = _base_facturacion_emitida(_ArchivoMem(*_fac), anios)
     return _clientes_sin_facturacion(base, anio)
 
-@st.cache_data(show_spinner="Procesando bases CFDI...")
-def _trazabilidad_cache(_fac_ing: tuple, _pago_ing: tuple, anios: tuple, version: str) -> dict:
+
+def _res_sf_cache(
+    fac: tuple, anio: int, anios: tuple, version: str
+) -> dict:
+    archivos, huella_archivo = _preparar_archivos_cache(fac)
+    return _res_sf_cache_data(
+        archivos[0], huella_archivo, anio, anios, version
+    )
+
+
+setattr(_res_sf_cache, "clear", _res_sf_cache_data.clear)
+
+
+@st.cache_data(show_spinner="Procesando bases CFDI...", max_entries=1, ttl=600)
+def _trazabilidad_cache_data(
+    _fac_ing: tuple,
+    _pago_ing: tuple,
+    huella_archivos: str,
+    anios: tuple,
+    version: str,
+) -> dict:
     """Insumos de facturación a crédito, complementos y notas de crédito de CLIENTES para el Índice (ventana `anios`): facturación anual (PUE + PPD, sin NCR);
     PPD con su importe aplicado por REP hasta la fecha de corte (= último REP de la ventana; pagos parciales sumados y con tope en el total de cada factura) solo para facturas
     emitidas con más de `DIAS_GRACIA_PPD` días de antigüedad; PPD sin ningún REP; REP cuyo UUID relacionado no está en la base de facturas; facturas PUE con REP asociado;
@@ -1132,8 +1384,19 @@ def _trazabilidad_cache(_fac_ing: tuple, _pago_ing: tuple, anios: tuple, version
             "ncr_monto_ppd": float(ncr_m[ncr["Metodo_Pago"] == "PPD"].sum()), "ventas_total": float(ventas["Total"].sum())}
 
 
-@st.cache_data(show_spinner=False)
-def _facturacion_anual_cache(_fac: tuple, lado: str, anios: tuple, version: str) -> dict:
+def _trazabilidad_cache(
+    fac_ing: tuple, pago_ing: tuple, anios: tuple, version: str
+) -> dict:
+    archivos, huella_archivos = _preparar_archivos_cache(fac_ing, pago_ing)
+    return _trazabilidad_cache_data(
+        archivos[0], archivos[1], huella_archivos, anios, version
+    )
+
+
+@st.cache_data(show_spinner=False, max_entries=2, ttl=600)
+def _facturacion_anual_cache_data(
+    _fac: tuple, lado: str, huella_archivo: str, anios: tuple, version: str
+) -> dict:
     """Facturación Total (Tipo Factura, PUE + PPD, columna Total, sin NCR) por año de emisión sobre `anios`: {año: MXN} | {'motivo': str}."""
     lector, etiqueta = (_facturas_cache, "Facturas") if lado == "ingresos" else (_facturas_egresos_cache, "Facturación recibida")
     try:
@@ -1146,8 +1409,19 @@ def _facturacion_anual_cache(_fac: tuple, lado: str, anios: tuple, version: str)
     return {int(a): float(v) for a, v in por_anio.items()}
 
 
-@st.cache_data(show_spinner="Procesando base de productos...", max_entries=2)
-def _operaciones_divisas_cache(nombre: str, _contenido, version: str) -> pd.DataFrame:
+def _facturacion_anual_cache(
+    fac: tuple, lado: str, anios: tuple, version: str
+) -> dict:
+    archivos, huella_archivo = _preparar_archivos_cache(fac)
+    return _facturacion_anual_cache_data(
+        archivos[0], lado, huella_archivo, anios, version
+    )
+
+
+@st.cache_data(show_spinner="Procesando base de productos...", max_entries=1, ttl=600)
+def _operaciones_divisas_cache_data(
+    nombre: str, _contenido, version: str, huella_contenido: str
+) -> pd.DataFrame:
     """Devuelve conceptos 841216 USD/EUR normalizados; marca duplicados solo con orden explícita y filas idénticas."""
     df = leer_archivo(nombre, _contenido)
     if isinstance(df, pd.DataFrame) and df.empty and not len(df.columns):
@@ -1238,6 +1512,13 @@ def _operaciones_divisas_cache(nombre: str, _contenido, version: str) -> pd.Data
     desfase = (salida["Fecha_CFDI"] - salida["Fecha_Operacion"]).dt.days
     salida["Desfase_Alerta"] = desfase.gt(DIAS_DESFASE_ALERTA).fillna(False)
     return salida.reset_index(drop=True)
+
+
+def _operaciones_divisas_cache(nombre: str, contenido, version: str) -> pd.DataFrame:
+    contenido_normalizado, huella = _normalizar_contenido_cache(nombre, contenido)
+    return _operaciones_divisas_cache_data(
+        nombre, contenido_normalizado, version, huella
+    )
 
 
 def validar_congruencia_fiscal(tipos_archivo: dict, regimen_seleccionado: str) -> list[str]:
@@ -1366,7 +1647,7 @@ def parsear_actividades_csf(texto: str) -> list[dict]:
 VERSION_PARSEADOR_ACTIVIDADES_CSF = "2"
 
 
-@st.cache_data(show_spinner="Leyendo la Constancia de Situación Fiscal…")
+@st.cache_data(show_spinner="Leyendo la Constancia de Situación Fiscal…", max_entries=1, ttl=600)
 def _constancia_cache(contenido: bytes, version: str) -> list[dict]:
     """PDF de la Constancia de Situación Fiscal -> actividades económicas (`parsear_actividades_csf`). ImportError si falta `pypdf`."""
     from pypdf import PdfReader
@@ -1637,7 +1918,7 @@ def emitidos_productos_sat(
     return salida
 
 
-@st.cache_data(show_spinner="Leyendo los productos emitidos…")
+@st.cache_data(show_spinner="Leyendo los productos emitidos…", max_entries=1, ttl=600)
 def _emitidos_productos_cache(
     nombre: str,
     contenido,
@@ -2191,7 +2472,7 @@ def _leer_archivo_clase_sat(nombre: str, contenido) -> pd.DataFrame:
     return leer_archivo(nombre, contenido)
 
 
-@st.cache_data(show_spinner="Procesando productos recibidos…", max_entries=2)
+@st.cache_data(show_spinner="Procesando productos recibidos…", max_entries=1, ttl=600)
 def _egresos_productos_cache(
     nombre: str,
     contenido,
@@ -2205,7 +2486,7 @@ def _egresos_productos_cache(
     )
 
 
-@st.cache_data(show_spinner=False, max_entries=8)
+@st.cache_data(show_spinner=False, max_entries=8, ttl=600)
 def _clasificar_base_clase_sat(
     nombre: str, contenido: bytes, version: str
 ) -> str | None:
@@ -2237,7 +2518,7 @@ def _clasificar_base_clase_sat(
     return None
 
 
-@st.cache_data(show_spinner="Leyendo el catálogo oficial del SAT…")
+@st.cache_data(show_spinner="Leyendo el catálogo oficial del SAT…", max_entries=1)
 def _leer_catalogo_sat(ruta: str, firma: int, version: str) -> dict:
     """Hoja `c_ClaveProdServ` (encabezado en la fila 5: `skiprows=4`) -> {'claves': {clave_8: Descripción}, 'archivo': nombre}. `firma` (fecha de modificación del archivo) invalida la
     caché si se reemplaza el catálogo. KeyError si la hoja no trae las columnas esperadas."""
