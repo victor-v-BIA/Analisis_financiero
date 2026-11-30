@@ -10,6 +10,8 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage, KeepTogether, Flowable
 from reportlab.pdfgen import canvas
 
+from debug_log import log_paso
+
 
 class StatusBadge(Flowable):
     _PALETA = {
@@ -246,12 +248,14 @@ def plotly_fig_to_reportlab_image(
             if trace.type == "pie" and isinstance(trace.textfont.size, (int, float)):
                 trace.textfont.size *= font_scale
 
+    log_paso("Inicio de renderizado de gráfica Plotly con to_image")
     img_bytes = fig.to_image(
         format="png",
         width=fig.layout.width or render_width,
         height=fig.layout.height or render_height,
         scale=3,
     )
+    log_paso("Fin de renderizado de gráfica Plotly con to_image")
     img_buffer = io.BytesIO(img_bytes)
     pil_img = PILImage.open(img_buffer)
 
@@ -294,6 +298,7 @@ def generate_modular_pdf(
     subtitle: str,
     elements: list
 ) -> bytes:
+    log_paso(f"Inicio de generación de PDF ({len(elements)} elementos)")
     buffer = io.BytesIO()
     
     doc = SimpleDocTemplate(
@@ -345,7 +350,7 @@ def generate_modular_pdf(
     story.append(Paragraph(subtitle, styles["Subtitle"]))
     story.append(Spacer(1, 10))
     
-    for el in elements:
+    for element_index, el in enumerate(elements, start=1):
         el_type = el.get("type")
         
         if el_type == "heading":
@@ -655,6 +660,7 @@ def generate_modular_pdf(
         elif el_type == "image":
             fig = el["fig"]
             if fig is not None:
+                log_paso(f"Preparando gráfica {element_index} para el PDF")
                 section_content = []
                 
                 # Opcional: si viene el título de la sección, lo unimos al bloque protegido de la gráfica
@@ -737,6 +743,10 @@ def generate_modular_pdf(
                 metrics_block.append(Spacer(1, 12))
                 story.append(KeepTogether(metrics_block))
                 
+    log_paso("Inicio de composición final del PDF")
     doc.build(story, canvasmaker=NumberedCanvas)
+    log_paso("Fin de composición final del PDF")
     buffer.seek(0)
-    return buffer.getvalue()
+    pdf_bytes = buffer.getvalue()
+    log_paso("Fin de generación de PDF")
+    return pdf_bytes

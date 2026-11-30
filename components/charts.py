@@ -1160,7 +1160,7 @@ def fig_barra_distribucion_100(
     elif n_leyendas <= 96:
         n_cols, fuente_leyenda, alto_linea, espacio_fila, max_chars = 2, 14, 24, 0, 46
     else:
-        n_cols, fuente_leyenda, alto_linea, espacio_fila, max_chars = 3, 12, 21, 0, 30
+        n_cols, fuente_leyenda, alto_linea, espacio_fila, max_chars = 3, 15, 21, 0, 30
 
     alto_titulo = 50
     alto_area_barra = 115

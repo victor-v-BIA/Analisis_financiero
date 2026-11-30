@@ -6,6 +6,10 @@ aplica los estilos globales, enruta los módulos y maneja las funciones de contr
 '''
 
 import hashlib
+import sys
+
+from debug_log import log_paso, logger
+log_paso("Inicio de importaciones de la aplicación")
 
 import streamlit as st
 from views.executive_view import (modulo_riesgo)
@@ -185,7 +189,9 @@ def main() -> None:
             if st.button("Sincronizar Carpeta ", type="primary", disabled=not folder_id):
                 with st.spinner("Buscando y clasificando en Drive..."):
                     from drive_service import listar_archivos_carpeta
+                    log_paso("Inicio de sincronización de archivos de Drive")
                     archivos_en_drive = listar_archivos_carpeta(folder_id)
+                    log_paso("Fin de sincronización de archivos de Drive")
                     
                     for f_info in archivos_en_drive:
                         nombre = f_info["name"].lower()
@@ -259,7 +265,9 @@ def main() -> None:
                 else:
                     with st.spinner("Analizando datos..."):
                         from core.loader import validar_congruencia_fiscal
+                        log_paso("Inicio de validación de congruencia fiscal")
                         alertas = validar_congruencia_fiscal(tipos_archivo, st.session_state['regimen'])
+                        log_paso("Fin de validación de congruencia fiscal")
 
                         alertas_no_verificacion = [
                             alerta for alerta in alertas
@@ -348,24 +356,38 @@ def main() -> None:
 
     # ENRUTAMIENTO FINAL
     if modulo == "Dashboard Ejecutivo (Riesgo y Viabilidad)":
+        log_paso("Inicio del módulo Dashboard Ejecutivo")
         modulo_riesgo(file_ingresos_facturas, file_ingresos_pago, file_egresos_facturas,
                       file_egresos_pago, file_nomina, file_egresos_productos=file_egresos_productos,
                       file_fix=file_fix, file_razones=file_razones)
+        log_paso("Fin del módulo Dashboard Ejecutivo")
     elif modulo == "Barrido y Visoría":
+        log_paso("Inicio del módulo Barrido y Visoría")
         modulo_ingresos_sat(
             file_ingresos_facturas,
             file_egresos_facturas,
             file_egresos_productos=file_egresos_productos,
             file_emitidos_productos=file_ingresos_productos,
         )
+        log_paso("Fin del módulo Barrido y Visoría")
 
     elif modulo == "Ingresos (Auditoría Operativa)":
+        log_paso("Inicio del módulo Ingresos")
         modulo_ingresos(file_ingresos_facturas, file_ingresos_pago, None,
                         file_egresos_facturas, file_egresos_pago, file_nomina,
                         file_ingresos_productos=file_ingresos_productos)
+        log_paso("Fin del módulo Ingresos")
     else:
+        log_paso("Inicio del módulo Egresos")
         modulo_egresos(file_egresos_facturas, file_egresos_pago, file_nomina, None,
                        file_ingresos_facturas, file_egresos_productos=file_egresos_productos)
+        log_paso("Fin del módulo Egresos")
 
 if __name__ == "__main__":
-    main()
+    try:
+        log_paso("Inicio de ejecución de la aplicación")
+        main()
+    except Exception:
+        logger.exception("Error no controlado en la ejecución de la aplicación")
+        sys.stderr.flush()
+        raise

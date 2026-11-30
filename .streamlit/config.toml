@@ -1,2 +1,8 @@
 [theme]
 primaryColor = "#0F2E85"
+
+[logger]
+level = "debug"
+
+[client]
+showErrorDetails = true

@@ -14,6 +14,7 @@ import numpy as np
 from pathlib import Path
 from zipfile import ZipFile
 from utils import (_ArchivoMem, _nb, _norm, a_numero, a_fecha, buscar_columna)
+from debug_log import log_paso
 from config import (CODIGO_VERSION, COLS_FACTURAS,
                     COLS_COMPLEMENTOS,COLS_COMPLEMENTOS_OPCIONALES,
                     COL_FECHA_REP,ANIOS_VENTANA, MES_ABREV, DIAS_GRACIA_PPD,
@@ -926,7 +927,10 @@ def _columnas_archivo(nombre: str, _contenido: bytes, version: str) -> list[str]
 
 @st.cache_data(show_spinner="Procesando bases CFDI...", max_entries=2)
 def _cargar_base_cache(nombre: str, _contenido: bytes, version: str) -> pd.DataFrame:
-    return leer_archivo(nombre, _contenido)
+    log_paso("Inicio de lectura y procesamiento de archivo")
+    resultado = leer_archivo(nombre, _contenido)
+    log_paso("Fin de lectura y procesamiento de archivo")
+    return resultado
 
 @st.cache_data(show_spinner=False)
 def _anios_analisis_cache(fac_ing, fac_egr, version: str) -> tuple:
