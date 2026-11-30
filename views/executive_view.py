@@ -21,6 +21,7 @@ from config import (CODIGO_VERSION, MESES_ES, VISTAS_CICLOS,
                     PLAZO_MIN_MESES, PLAZO_MAX_MESES,
                     MARGEN_COMERCIAL_DEFECTO, TIIE_DEFECTO,
                     PREFIJO_DIVISAS,PALETA_AZULES_BIA)
+from debug_log import log_df, log_paso
 
 from components.charts import (_grafica_diferencia_anual, _html_detalle_anual, _grafica_diferencia_cobros_pagos,
                                 _grafica_ciclos_lineas,_grafica_velas,_grafica_plazos_comparativa,
@@ -60,6 +61,7 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
     a_pago_egr = _nb(df_pagos_egresos) if df_pagos_egresos is not None else None
     a_nomina = _nb(f_nomina) if f_nomina is not None else None
     anios_5 = anios_5_archivos(f_ingresos_fac, f_egresos_fac)
+    log_paso(f"Dashboard Ejecutivo | Años de análisis: {anios_5}")
 
     if a_fac_ing is not None and a_pago_ing is not None:
         anual_ing, motivo_ing = _anual_ppd_cache("clientes", a_fac_ing, a_pago_ing, anios_5, CODIGO_VERSION)
@@ -81,6 +83,11 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
             ) if archivo is None
         ]
         anual_egr, motivo_egr = None, "**Archivos faltantes:** " + ", ".join(faltantes_egr)
+
+    if isinstance(anual_ing, pd.DataFrame):
+        log_df("Dashboard Ejecutivo | PPD ingresos", anual_ing)
+    if isinstance(anual_egr, pd.DataFrame):
+        log_df("Dashboard Ejecutivo | PPD egresos", anual_egr)
 
     def _bloque_anual(columna, titulo, anual, motivo, nombre_serie, lado, ayuda):
         with columna:
@@ -107,6 +114,7 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
             
             # 2. Generamos la tabla de detalle anual para la interfaz web y el PDF
             df_detalle = _tabla_detalle_anual(anual)
+            log_df(f"Dashboard Ejecutivo | Detalle anual {lado}", df_detalle)
             df_detalle_pdf = df_detalle.copy()
             for col in df_detalle_pdf.columns:
                 if col != "Año":
@@ -165,6 +173,7 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
         balance = {"disponible": False, "motivos": {"**Archivos faltantes**": ", ".join(faltantes_balance)}}
     else:
         a_productos = _datos_archivo_cache(file_egresos_productos) if file_egresos_productos is not None else None
+        log_paso("Dashboard Ejecutivo | Antes de cargar las bases del balance")
         try:
             balance = _balance_cache(a_fac_ing, a_pago_ing, a_fac_egr, a_pago_egr, a_nomina,
                                      a_productos, a_productos, anios_5, CODIGO_VERSION)
@@ -193,6 +202,7 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
         st.info(f"{detalle}.")
     else:
         mensual = balance["mensual"]
+        log_df("Dashboard Ejecutivo | Balance mensual", mensual)
         cobertura = balance["cobertura"]
         anios_ok = _anios_cobertura_completa(mensual, cobertura)
         anios_disp = sorted({int(a) for a in mensual.index.year}, reverse=True)

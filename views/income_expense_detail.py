@@ -16,6 +16,7 @@ from components.charts import (
 )
 
 from config import CODIGO_VERSION, NOTA_METODOLOGICA_CLASE_SAT, TOP_FILAS_CLASE_SAT
+from debug_log import log_df
 from core.loader import (
     _actividades_constancia_sat,
     _clasificar_base_clase_sat,
@@ -453,6 +454,7 @@ def _seccion_clave_sat(
                                  "text": escape(mensaje)})
         return []
 
+    log_df("Barrido y Visoría | Cache de productos emitidos", d)
 
     if d.empty:
         mensaje = (
@@ -495,6 +497,7 @@ def _seccion_clave_sat(
 
     anios_seleccionados = [int(anio) for anio in elegidos]
     d_sel = d[d["Anio"].isin(anios_seleccionados)]
+    log_df("Barrido y Visoría | Productos emitidos del periodo", d_sel)
     if d_sel.empty:
         mensaje = "No hay partidas emitidas para los años seleccionados."
         st.info(mensaje)
@@ -644,6 +647,8 @@ def _seccion_egresos_sat(
                                  "text": escape(mensaje)})
         return
 
+    log_df("Barrido y Visoría | Cache de productos recibidos", d)
+
     filas_sin_cruce = d.attrs.get("filas_sin_cruce", 0)
     comprobantes_sin_cruce = d.attrs.get("comprobantes_sin_cruce", 0)
     filas_sin_tc = d.attrs.get("filas_sin_tipo_cambio", 0)
@@ -707,6 +712,7 @@ def _seccion_egresos_sat(
         return
 
     d_sel = d[d["Anio"].isin(anios_seleccionados)]
+    log_df("Barrido y Visoría | Productos recibidos del periodo", d_sel)
     if d_sel.empty:
         mensaje = "No hay partidas de egresos para los años seleccionados."
         st.info(mensaje)

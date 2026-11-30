@@ -14,7 +14,7 @@ import numpy as np
 from pathlib import Path
 from zipfile import ZipFile
 from utils import (_ArchivoMem, _nb, _norm, a_numero, a_fecha, buscar_columna)
-from debug_log import log_paso
+from debug_log import log_df, log_paso
 from config import (CODIGO_VERSION, COLS_FACTURAS,
                     COLS_COMPLEMENTOS,COLS_COMPLEMENTOS_OPCIONALES,
                     COL_FECHA_REP,ANIOS_VENTANA, MES_ABREV, DIAS_GRACIA_PPD,
@@ -986,9 +986,11 @@ def _facturas_cache_procesar(nombre: str, _contenido, version: str, huella_conte
 
 def _facturas_cache(nombre: str, contenido, version: str):
     contenido_normalizado, huella = _normalizar_contenido_cache(nombre, contenido)
-    return _facturas_cache_procesar(
+    resultado = _facturas_cache_procesar(
         nombre, contenido_normalizado, version, huella
     )
+    log_df(f"Cache de facturas | ID: {huella[:12]}", resultado[0])
+    return resultado
 
 @st.cache_data(show_spinner="Procesando facturación recibida…", max_entries=2, ttl=600)
 def _facturas_egresos_cache_data(
@@ -999,9 +1001,11 @@ def _facturas_egresos_cache_data(
 
 def _facturas_egresos_cache(nombre: str, contenido, version: str):
     contenido_normalizado, huella = _normalizar_contenido_cache(nombre, contenido)
-    return _facturas_egresos_cache_data(
+    resultado = _facturas_egresos_cache_data(
         nombre, contenido_normalizado, version, huella
     )
+    log_df(f"Cache de facturación recibida | ID: {huella[:12]}", resultado[0])
+    return resultado
 
 
 @st.cache_data(show_spinner="Procesando complementos de pago…", max_entries=2, ttl=600)
@@ -1013,9 +1017,11 @@ def _complementos_cache_data(
 
 def _complementos_cache(nombre: str, contenido, version: str):
     contenido_normalizado, huella = _normalizar_contenido_cache(nombre, contenido)
-    return _complementos_cache_data(
+    resultado = _complementos_cache_data(
         nombre, contenido_normalizado, version, huella
     )
+    log_df(f"Cache de complementos | ID: {huella[:12]}", resultado[0])
+    return resultado
 
 
 @st.cache_data(show_spinner=False, max_entries=5, ttl=600)
@@ -1792,6 +1798,7 @@ def emitidos_productos_sat(
     base["Tipo_Cambio_Encabezado"] = base["UUID"].map(
         encabezados["Tipo_Cambio_Encabezado"]
     )
+    log_df("Barrido y Visoría | Cruce de emitidos con encabezados", base)
     estatus = base["Estatus_Encabezado"].fillna("").map(_norm)
     tipo = base["Tipo_Encabezado"].fillna("").map(_norm)
     tiene_cruce = base["UUID"].isin(encabezados.index)
@@ -2357,6 +2364,8 @@ def egresos_productos_sat(
             base[nombre] = base["_Indice_Encabezado"].map(mapa)
         modo_cruce = "reconstrucción por Partida"
 
+    log_df("Barrido y Visoría | Cruce de recibidos con encabezados", base)
+
     factor_mxn, usa_tc_dof = _factor_mxn_productos(
         base["Moneda"],
         base["Tipo_Cambio"],
@@ -2464,12 +2473,17 @@ def egresos_productos_sat(
 
 def _leer_archivo_clase_sat(nombre: str, contenido) -> pd.DataFrame:
     if isinstance(contenido, tuple):
-        dfs = [
-            leer_archivo(nombre_parte, bytes_parte)
-            for nombre_parte, bytes_parte in contenido
-        ]
-        return pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
-    return leer_archivo(nombre, contenido)
+        dfs = []
+        for nombre_parte, bytes_parte in contenido:
+            df = leer_archivo(nombre_parte, bytes_parte)
+            log_df(f"Barrido y Visoría | Archivo leído: {nombre_parte}", df)
+            dfs.append(df)
+        resultado = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
+        log_df("Barrido y Visoría | Concatenación de archivos", resultado)
+        return resultado
+    resultado = leer_archivo(nombre, contenido)
+    log_df(f"Barrido y Visoría | Archivo leído: {nombre}", resultado)
+    return resultado
 
 
 @st.cache_data(show_spinner="Procesando productos recibidos…", max_entries=1, ttl=600)

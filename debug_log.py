@@ -3,6 +3,8 @@ import logging
 import os
 import sys
 
+import pandas as pd
+
 
 faulthandler.enable(file=sys.stderr)
 
@@ -38,3 +40,10 @@ def log_paso(paso: str) -> None:
     for handler in logger.handlers:
         handler.flush()
     sys.stderr.flush()
+
+
+def log_df(nombre: str, df: pd.DataFrame) -> None:
+    mb = df.memory_usage(deep=True).sum() / (1024 * 1024)
+    log_paso(
+        f"{nombre}: {len(df):,} filas x {len(df.columns)} cols ({mb:.1f} MB)"
+    )
