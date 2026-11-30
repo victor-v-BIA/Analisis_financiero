@@ -1112,7 +1112,7 @@ def _render_tabla_clase_sat(t: pd.DataFrame, key_prefix: str) -> None:
         datos_render = df_mostrar.style.apply(_resaltar_total, axis=1) if not df_mostrar.empty else df_mostrar
         st.dataframe(
             datos_render,
-            use_container_width=True,
+            width='stretch',
             hide_index=True,
             column_config=column_config,
         )
