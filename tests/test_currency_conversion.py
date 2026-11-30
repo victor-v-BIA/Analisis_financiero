@@ -5,8 +5,13 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from core.finance_logic import facturas_a_mxn, excluir_cfdis_divisas_emitidos
+from core.finance_logic import (
+    anual_ppd_clientes,
+    facturas_a_mxn,
+    excluir_cfdis_divisas_emitidos,
+)
 from core.loader import (
+    _anios_analisis_cache,
     _egresos_productos_cache,
     _emitidos_productos_cache,
     _leer_archivo_clase_sat,
@@ -16,11 +21,13 @@ from core.loader import (
     _clasificar_base_clase_sat,
     _factor_mxn_productos,
     _resumen_sf_cache,
+    anios_5_archivos,
     emitidos_productos_sat,
     egresos_productos_sat,
     leer_facturas,
     leer_facturas_egresos,
 )
+from utils import _ArchivoMem
 
 
 class CurrencyConversionTests(unittest.TestCase):
@@ -432,6 +439,61 @@ class CurrencyConversionTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(result.iloc[0]["Facturación PPD"], 2000)
         self.assertEqual(result.iloc[0]["Complementos"], 2000)
+
+    def test_annual_ppd_uses_shared_normalized_invoice_dataframe(self):
+        facturas = pd.DataFrame({
+            "Fecha": pd.to_datetime(["2025-01-15"]),
+            "Es_NCR": [False],
+            "Metodo_Pago": ["PPD"],
+            "Total": [2000.0],
+            "UUID": ["E1"],
+        })
+        complementos = pd.DataFrame({
+            "Fecha_Cobro": pd.to_datetime(["2025-02-01"]),
+            "Cobro_Efectivo": [2000.0],
+            "UUID_DR": ["E1"],
+        })
+
+        with (
+            patch(
+                "core.finance_logic._facturas_cache",
+                side_effect=AssertionError("facturas se deben reutilizar"),
+            ),
+            patch(
+                "core.finance_logic._complementos_cache",
+                return_value=(complementos, None),
+            ),
+        ):
+            resultado = anual_ppd_clientes(
+                _ArchivoMem("emitidos.csv", b""),
+                _ArchivoMem("complementos.csv", b""),
+                (2025,),
+                facturas=facturas,
+            )
+
+        self.assertEqual(resultado.iloc[0]["Facturación PPD"], 2000)
+        self.assertEqual(resultado.iloc[0]["Complementos"], 2000)
+
+    def test_analysis_years_use_shared_normalized_invoice_dataframe(self):
+        _anios_analisis_cache.clear()
+        self.addCleanup(_anios_analisis_cache.clear)
+        facturas = pd.DataFrame({
+            "Fecha": pd.to_datetime(["2025-01-15"]),
+            "Es_NCR": [False],
+        })
+
+        with patch(
+            "core.loader._facturas_cache",
+            side_effect=AssertionError("facturas se deben reutilizar"),
+        ):
+            anios = anios_5_archivos(
+                _ArchivoMem("emitidos.csv", b""),
+                None,
+                facturas_emitidas=facturas,
+                facturas_emitidas_proporcionada=True,
+            )
+
+        self.assertEqual(anios, (2021, 2022, 2023, 2024, 2025))
 
     def test_income_dashboard_caches_reprocess_updated_ccr_invoice_file(self):
         _concentracion_cache.clear()

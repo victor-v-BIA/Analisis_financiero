@@ -5,6 +5,10 @@ sincronizar archivos desde Google Drive o localmente (Lazy Loading),
 aplica los estilos globales, enruta los módulos y maneja las funciones de control.
 '''
 
+import os
+
+os.environ.setdefault("ARROW_DEFAULT_MEMORY_POOL", "system")
+
 import hashlib
 import sys
 

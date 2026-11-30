@@ -14,7 +14,8 @@ from views.financial_ratios_view import _seccion_razones
 
 from core.loader import (_datos_archivo_cache, anios_5_archivos, _anual_ppd_cache,
                          _balance_cache, _tiempos_cache,_concentracion_cache,
-                         _resumen_sf_cache,_res_sf_cache,_operaciones_divisas_cache)
+                         _resumen_sf_cache,_res_sf_cache,_operaciones_divisas_cache,
+                         _facturas_cache)
 
 from config import (CODIGO_VERSION, MESES_ES, VISTAS_CICLOS,
                     METRICAS_VISUALIZAR, PLAZO_DEFECTO_MESES,
@@ -60,11 +61,32 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
     a_fac_egr = _nb(f_egresos_fac) if f_egresos_fac is not None else None
     a_pago_egr = _nb(df_pagos_egresos) if df_pagos_egresos is not None else None
     a_nomina = _nb(f_nomina) if f_nomina is not None else None
-    anios_5 = anios_5_archivos(f_ingresos_fac, f_egresos_fac)
+    facturas_ing = None
+    error_facturas_ing = None
+    if a_fac_ing is not None:
+        try:
+            facturas_ing, _ = _facturas_cache(
+                a_fac_ing[0], a_fac_ing[1], CODIGO_VERSION
+            )
+        except KeyError as error:
+            error_facturas_ing = error.args[0]
+
+    anios_5 = anios_5_archivos(
+        f_ingresos_fac,
+        f_egresos_fac,
+        facturas_emitidas=facturas_ing,
+        facturas_emitidas_proporcionada=a_fac_ing is not None,
+    )
     log_paso(f"Dashboard Ejecutivo | Años de análisis: {anios_5}")
 
     if a_fac_ing is not None and a_pago_ing is not None:
-        anual_ing, motivo_ing = _anual_ppd_cache("clientes", a_fac_ing, a_pago_ing, anios_5, CODIGO_VERSION)
+        if error_facturas_ing is not None:
+            anual_ing, motivo_ing = None, error_facturas_ing
+        else:
+            anual_ing, motivo_ing = _anual_ppd_cache(
+                "clientes", a_fac_ing, a_pago_ing, anios_5, CODIGO_VERSION,
+                facturas=facturas_ing,
+            )
     else:
         faltantes_ing = [
             nombre for nombre, archivo in (
@@ -176,7 +198,8 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
         log_paso("Dashboard Ejecutivo | Antes de cargar las bases del balance")
         try:
             balance = _balance_cache(a_fac_ing, a_pago_ing, a_fac_egr, a_pago_egr, a_nomina,
-                                     a_productos, a_productos, anios_5, CODIGO_VERSION)
+                                     a_productos, a_productos, anios_5, CODIGO_VERSION,
+                                     facturas_ing=facturas_ing)
         except (KeyError, ValueError) as e:
             if file_egresos_productos is not None:
                 st.error(f"'{file_egresos_productos.name}' no tiene la estructura esperada para detectar compras "
@@ -514,7 +537,9 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
     if a_fac_ing is None:
         conc = {"motivo": "Falta Facturación Emitida", "sin_cliente": False}
     else:
-        conc = _concentracion_cache(a_fac_ing, anios_5, CODIGO_VERSION)
+        conc = _concentracion_cache(
+            a_fac_ing, anios_5, CODIGO_VERSION, facturas=facturas_ing
+        )
     if conc["motivo"] is None and not conc["sin_cliente"]:
         por_cliente = conc["por_cliente"]
         total_general = conc["total_general"]
@@ -649,7 +674,9 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
             "defecto": None,
         }
     else:
-        resumen_sf = _resumen_sf_cache(a_fac_ing, anios_5, CODIGO_VERSION)
+        resumen_sf = _resumen_sf_cache(
+            a_fac_ing, anios_5, CODIGO_VERSION, facturas=facturas_ing
+        )
     if resumen_sf["motivo"] is not None:
         st.warning(f"No se pudo calcular: {resumen_sf['motivo']}.")
     elif resumen_sf["vacia"]:
@@ -659,7 +686,9 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
         if st.session_state.get("sf_anio_sel") not in anios_sf:
             st.session_state["sf_anio_sel"] = resumen_sf["defecto"]
         anio_sf = int(st.selectbox("Año de análisis", anios_sf, key="sf_anio_sel"))
-        res_sf = _res_sf_cache(a_fac_ing, anio_sf, anios_5, CODIGO_VERSION)
+        res_sf = _res_sf_cache(
+            a_fac_ing, anio_sf, anios_5, CODIGO_VERSION, facturas=facturas_ing
+        )
         if not res_sf["disponible"]:
             st.info(f"Información insuficiente: {res_sf['motivo']}")
         elif res_sf["n"] == 0:

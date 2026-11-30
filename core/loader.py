@@ -3,6 +3,10 @@
 Encargado de leer los archivos subidos (Excel/CSV), 
 validar columnas, limpiar formatos de texto/fechas y gestionar la caché de Streamlit.
 '''
+import os
+
+os.environ.setdefault("ARROW_DEFAULT_MEMORY_POOL", "system")
+
 import pandas as pd
 import pyarrow as pa
 import streamlit as st
@@ -22,6 +26,10 @@ from config import (CODIGO_VERSION, COLS_FACTURAS,
                     PREFIJO_DIVISAS, DIAS_DESFASE_ALERTA, COLUMNAS_OPERACIONES_DIVISAS,COLS_EMITIDOS_PRODUCTOS,
                     COLS_EMITIDOS_PRODUCTOS_OPC,ETIQUETA_CLAVE_GENERICA,CLASE_GENERICA_SAT)
 
+
+def _liberar_memoria_arrow() -> None:
+    gc.collect()
+    pa.default_memory_pool().release_unused()
 
 
 def _datos_archivo_cache(archivo) -> tuple[str, bytes | tuple[tuple[str, bytes], ...]]:
@@ -673,11 +681,17 @@ def excluir_años_incompletos(df: pd.DataFrame, col_fecha: str, etiqueta: str,
         f"{etiqueta}: {int(fuera.sum())} filas (${df.loc[fuera, monto].sum():,.2f}) fuera de la ventana de análisis "
         f"{min(anios)}–{max(anios)} descartadas."]
 
-def anios_5_archivos(f_emitidos, f_recibidos) -> tuple:
+def anios_5_archivos(
+    f_emitidos,
+    f_recibidos,
+    facturas_emitidas: pd.DataFrame | None = None,
+    facturas_emitidas_proporcionada: bool = False,
+) -> tuple:
     """`anios_5` (ventana móvil de 5 años) a partir de los archivos subidos de facturas emitidas y recibidas (o None)."""
     return _anios_analisis_cache(None if f_emitidos is None else (f_emitidos.name, f_emitidos.getvalue()),
                                  None if f_recibidos is None else (f_recibidos.name, f_recibidos.getvalue()),
-                                 CODIGO_VERSION)
+                                 CODIGO_VERSION, facturas_emitidas,
+                                 facturas_emitidas_proporcionada)
 
 
 def _preparar_nomina(df_nomina: pd.DataFrame) -> pd.DataFrame | None:
@@ -1061,7 +1075,12 @@ def _cargar_base_cache(nombre: str, contenido, version: str) -> pd.DataFrame:
 
 @st.cache_data(show_spinner=False, max_entries=2, ttl=600)
 def _anios_analisis_cache_data(
-    _fac_ing, _fac_egr, huella_archivos: str, version: str
+    _fac_ing,
+    _fac_egr,
+    huella_archivos: str,
+    version: str,
+    _facturas_ing: pd.DataFrame | None,
+    facturas_ing_proporcionada: bool,
 ) -> tuple:
     """`obtener_anios_analisis` sobre las facturas de Emitidos (Ingresos) y Recibidos (Egresos), en caché."""
     def leer(lector, archivo):
@@ -1071,16 +1090,34 @@ def _anios_analisis_cache_data(
             return lector(archivo[0], archivo[1], version)[0]
         except KeyError:
             return None
-    return tuple(obtener_anios_analisis(
-        leer(_facturas_cache, _fac_ing),
-        leer(_facturas_egresos_cache, _fac_egr),
-    ))
+    facturas_emitidas = (
+        _facturas_ing
+        if facturas_ing_proporcionada
+        else leer(_facturas_cache, _fac_ing)
+    )
+    return tuple(
+        obtener_anios_analisis(
+            facturas_emitidas,
+            leer(_facturas_egresos_cache, _fac_egr),
+        )
+    )
 
 
-def _anios_analisis_cache(fac_ing, fac_egr, version: str) -> tuple:
+def _anios_analisis_cache(
+    fac_ing,
+    fac_egr,
+    version: str,
+    facturas_ing: pd.DataFrame | None = None,
+    facturas_ing_proporcionada: bool = False,
+) -> tuple:
     archivos, huella_archivos = _preparar_archivos_cache(fac_ing, fac_egr)
     return _anios_analisis_cache_data(
-        archivos[0], archivos[1], huella_archivos, version
+        archivos[0],
+        archivos[1],
+        huella_archivos,
+        version,
+        facturas_ing,
+        facturas_ing_proporcionada,
     )
 
 
@@ -1095,23 +1132,37 @@ def _anual_ppd_cache_data(
     huella_archivos: str,
     anios: tuple,
     version: str,
+    _facturas: pd.DataFrame | None,
 ):
     """Sección 1: `anual_ppd_clientes` / `anual_ppd_proveedores` en caché -> (DataFrame | None, motivo | None)."""
     from core.finance_logic import anual_ppd_clientes, anual_ppd_proveedores
 
-    calculo = anual_ppd_clientes if lado == "clientes" else anual_ppd_proveedores
     try:
-        return calculo(_ArchivoMem(*_fac), _ArchivoMem(*_rep), anios), None
+        if lado == "clientes":
+            return anual_ppd_clientes(
+                _ArchivoMem(*_fac),
+                _ArchivoMem(*_rep),
+                anios,
+                facturas=_facturas,
+            ), None
+        return anual_ppd_proveedores(
+            _ArchivoMem(*_fac), _ArchivoMem(*_rep), anios
+        ), None
     except KeyError as e:
         return None, e.args[0]
 
 
 def _anual_ppd_cache(
-    lado: str, fac: tuple, rep: tuple, anios: tuple, version: str
+    lado: str,
+    fac: tuple,
+    rep: tuple,
+    anios: tuple,
+    version: str,
+    facturas: pd.DataFrame | None = None,
 ):
     archivos, huella_archivos = _preparar_archivos_cache(fac, rep)
     return _anual_ppd_cache_data(
-        lado, archivos[0], archivos[1], huella_archivos, anios, version
+        lado, archivos[0], archivos[1], huella_archivos, anios, version, facturas
     )
 
 
@@ -1129,6 +1180,7 @@ def _balance_cache_data(
     huella_archivos: str,
     anios: tuple,
     version: str,
+    _facturas_ing: pd.DataFrame | None,
 ) -> dict:
     """Sección 2: carga de las 5 bases, complementos mensuales (`rep_mensual_*`) y `_balance_documental_mensual`, todo
     en caché (el cambio de radio/selector no recalcula nada)."""
@@ -1164,7 +1216,9 @@ def _balance_cache_data(
                 excluir_pagos = uuid_relacionados.isin(uuids_divisas)
                 pagos_divisas_excluidos = int(excluir_pagos.sum())
                 df_pago_egr = df_pago_egr.loc[~excluir_pagos]
-    rep_ing = rep_mensual_clientes(f_fi, f_pi, anios)
+    rep_ing = rep_mensual_clientes(
+        f_fi, f_pi, anios, facturas=_facturas_ing
+    )
     rep_egr = rep_mensual_proveedores(f_fe, f_pe, anios, uuids_excluir_divisas=uuids_divisas)
     balance = _balance_documental_mensual(
         df_fac_ing, df_pago_ing, df_fac_egr, df_pago_egr, cargar_base(_ArchivoMem(*_nomina)),
@@ -1190,6 +1244,7 @@ def _balance_cache(
     productos_cache_key: tuple | None,
     anios: tuple,
     version: str,
+    facturas_ing: pd.DataFrame | None = None,
 ) -> dict:
     archivos, huella_archivos = _preparar_archivos_cache(
         fac_ing, pago_ing, fac_egr, pago_egr, nomina, productos
@@ -1204,6 +1259,7 @@ def _balance_cache(
         huella_archivos,
         anios,
         version,
+        facturas_ing,
     )
 
 
@@ -1246,13 +1302,20 @@ def _tiempos_cache(
 
 @st.cache_data(show_spinner="Procesando bases CFDI...", max_entries=1, ttl=600)
 def _concentracion_cache_data(
-    _fac: tuple, huella_archivo: str, anios: tuple, version: str
+    _fac: tuple,
+    huella_archivo: str,
+    anios: tuple,
+    version: str,
+    _facturas: pd.DataFrame | None,
 ) -> dict:
     """Sección 5: importes por cliente (RFC Receptor) de la Facturación Emitida Total, en caché. Devuelve un dict con
     `motivo` (str | None), `sin_cliente` (bool) y, si hay datos, `agrupa_por_rfc`, `por_cliente` (Serie descendente),
     `total_general`, `fact_emitida_total` y `nombre_por_id`."""
     try:
-        facturas, _ = _facturas_cache(_fac[0], _fac[1], version)
+        if _facturas is None:
+            facturas, _ = _facturas_cache(_fac[0], _fac[1], version)
+        else:
+            facturas = _facturas
         facturas, _ = excluir_años_incompletos(facturas, "Fecha", "Facturas", anios)
     except KeyError as e:
         return {"motivo": e.args[0], "sin_cliente": False}
@@ -1280,10 +1343,15 @@ def _concentracion_cache_data(
             "nombre_por_id": nombre_por_id}
 
 
-def _concentracion_cache(fac: tuple, anios: tuple, version: str) -> dict:
+def _concentracion_cache(
+    fac: tuple,
+    anios: tuple,
+    version: str,
+    facturas: pd.DataFrame | None = None,
+) -> dict:
     archivos, huella_archivo = _preparar_archivos_cache(fac)
     return _concentracion_cache_data(
-        archivos[0], huella_archivo, anios, version
+        archivos[0], huella_archivo, anios, version, facturas
     )
 
 
@@ -1292,13 +1360,19 @@ setattr(_concentracion_cache, "clear", _concentracion_cache_data.clear)
 
 @st.cache_data(show_spinner="Procesando bases CFDI...", max_entries=2, ttl=600)
 def _resumen_sf_cache_data(
-    _fac: tuple, huella_archivo: str, anios: tuple, version: str
+    _fac: tuple,
+    huella_archivo: str,
+    anios: tuple,
+    version: str,
+    _facturas: pd.DataFrame | None,
 ) -> dict:
     """Sección 6: base de facturación emitida y años analizables, en caché. `motivo` (str | None; no se pudo leer la
     base), `vacia`, `anios` (descendente) y `defecto` (último año con periodo anterior comparable)."""
     from core.finance_logic import _base_facturacion_emitida, _clientes_sin_facturacion
 
-    base, motivo = _base_facturacion_emitida(_ArchivoMem(*_fac), anios)
+    base, motivo = _base_facturacion_emitida(
+        _ArchivoMem(*_fac), anios, facturas=_facturas
+    )
     if base is None:
         return {"motivo": motivo, "vacia": False, "anios": [], "defecto": None}
     if base.empty:
@@ -1308,10 +1382,15 @@ def _resumen_sf_cache_data(
     return {"motivo": None, "vacia": False, "anios": anios, "defecto": defecto}
 
 
-def _resumen_sf_cache(fac: tuple, anios: tuple, version: str) -> dict:
+def _resumen_sf_cache(
+    fac: tuple,
+    anios: tuple,
+    version: str,
+    facturas: pd.DataFrame | None = None,
+) -> dict:
     archivos, huella_archivo = _preparar_archivos_cache(fac)
     return _resumen_sf_cache_data(
-        archivos[0], huella_archivo, anios, version
+        archivos[0], huella_archivo, anios, version, facturas
     )
 
 
@@ -1325,20 +1404,27 @@ def _res_sf_cache_data(
     anio: int,
     anios: tuple,
     version: str,
+    _facturas: pd.DataFrame | None,
 ) -> dict:
     """Sección 6: `_clientes_sin_facturacion` del año elegido, en caché."""
     from core.finance_logic import _base_facturacion_emitida, _clientes_sin_facturacion
 
-    base, _ = _base_facturacion_emitida(_ArchivoMem(*_fac), anios)
+    base, _ = _base_facturacion_emitida(
+        _ArchivoMem(*_fac), anios, facturas=_facturas
+    )
     return _clientes_sin_facturacion(base, anio)
 
 
 def _res_sf_cache(
-    fac: tuple, anio: int, anios: tuple, version: str
+    fac: tuple,
+    anio: int,
+    anios: tuple,
+    version: str,
+    facturas: pd.DataFrame | None = None,
 ) -> dict:
     archivos, huella_archivo = _preparar_archivos_cache(fac)
     return _res_sf_cache_data(
-        archivos[0], huella_archivo, anio, anios, version
+        archivos[0], huella_archivo, anio, anios, version, facturas
     )
 
 
@@ -2726,6 +2812,8 @@ def _leer_grupo_columnas_clase_sat(
         if dfs
         else pd.DataFrame(columns=columnas_unidas)
     )
+    del dfs
+    _liberar_memoria_arrow()
     log_df("Barrido y Visoría | Encabezados SAT recortados", resultado)
     return resultado
 
@@ -2796,6 +2884,8 @@ def _emitidos_productos_resumen_cache(
         )
         log_df(f"Barrido y Visoría | Productos emitidos cargados: {nombre}", df)
         if df.empty:
+            del df
+            _liberar_memoria_arrow()
             continue
         procesado = emitidos_productos_sat(
             df,
@@ -2807,7 +2897,7 @@ def _emitidos_productos_resumen_cache(
         resumenes.append(procesado)
         _agregar_atributos(atributos, procesado.attrs, _ATRIBUTOS_RESUMEN_EMITIDOS)
         del procesado, df
-        gc.collect()
+        _liberar_memoria_arrow()
     resultado = _consolidar_resumenes_productos_sat(resumenes)
     resultado.attrs.update(atributos)
     return resultado
@@ -2869,7 +2959,6 @@ def _egresos_productos_por_lotes(
                 )
                 dfs.append(df)
                 del df
-                gc.collect()
             productos_completos = (
                 pd.concat(dfs, ignore_index=True)
                 if dfs
@@ -2884,7 +2973,7 @@ def _egresos_productos_por_lotes(
                 productos_completos, encabezados, solo_resumen=True
             )
             del productos_completos, dfs
-            gc.collect()
+            _liberar_memoria_arrow()
             return resultado
 
     bloques: list[dict] = []
@@ -2908,7 +2997,7 @@ def _egresos_productos_por_lotes(
             if df.empty:
                 bloques_por_archivo.append(0)
                 del df
-                gc.collect()
+                _liberar_memoria_arrow()
                 continue
             preprocesados = egresos_productos_sat(
                 df,
@@ -2922,7 +3011,7 @@ def _egresos_productos_por_lotes(
             block_id_offset += len(bloques_archivo)
             encabezados_para_cruce = encabezados_archivo
             del preprocesados, bloques_archivo, encabezados_archivo, df
-            gc.collect()
+            _liberar_memoria_arrow()
 
     asignaciones_bloques = (
         _emparejar_bloques_egresos(bloques, encabezados_para_cruce)
@@ -2930,7 +3019,7 @@ def _egresos_productos_por_lotes(
         else None
     )
     del bloques, encabezados_para_cruce
-    gc.collect()
+    _liberar_memoria_arrow()
     resumenes = []
     atributos: dict[str, int] = {}
     uuids_locales_procesados: set[str] = set()
@@ -2949,7 +3038,7 @@ def _egresos_productos_por_lotes(
         if df.empty:
             block_id_offset += cantidad_bloques
             del df
-            gc.collect()
+            _liberar_memoria_arrow()
             continue
         procesado = egresos_productos_sat(
             df,
@@ -2965,7 +3054,7 @@ def _egresos_productos_por_lotes(
         atributos["modo_cruce"] = procesado.attrs.get("modo_cruce")
         block_id_offset += cantidad_bloques
         del procesado, df
-        gc.collect()
+        _liberar_memoria_arrow()
     resultado = _consolidar_resumenes_productos_sat(resumenes)
     resultado.attrs.update(atributos)
     return resultado

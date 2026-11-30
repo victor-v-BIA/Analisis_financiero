@@ -1020,13 +1020,18 @@ def _comentarios_cobros_pagos(mensual: pd.DataFrame, anios_ok: list[int], anio_s
     return out
 
 
-def _base_facturacion_emitida(f_fac, anios=None) -> tuple[pd.DataFrame | None, str | None]:
+def _base_facturacion_emitida(
+    f_fac, anios=None, facturas: pd.DataFrame | None = None
+) -> tuple[pd.DataFrame | None, str | None]:
     """Base de "Facturación Emitida Total" del módulo de Ingresos (la misma del Índice de Concentración): facturas
     'Activo' de Tipo Factura, PUE y PPD, columna `Total` (sin conversión de moneda, igual que Ingresos), SIN notas de
     crédito, de la ventana de 5 años (`anios_5`). Devuelve (DataFrame[Fecha, RFC_Receptor, Nombre_Receptor,
     Total] | None, motivo | None); `None` si falta una columna indispensable (incluido RFC Receptor)."""
     try:
-        facturas, _ = _facturas_cache(f_fac.name, f_fac.getvalue(), CODIGO_VERSION)
+        if facturas is None:
+            facturas, _ = _facturas_cache(
+                f_fac.name, f_fac.getvalue(), CODIGO_VERSION
+            )
         facturas, _ = excluir_años_incompletos(facturas, "Fecha", "Facturas", anios)
     except KeyError as e:
         return None, e.args[0]
@@ -1120,13 +1125,18 @@ def _armar_anual_ppd(facturacion: pd.Series, complementos: pd.Series) -> pd.Data
                          "Porcentaje": [(d / f * 100) if f != 0 else None for d, f in zip(dif.values, fact.values)]})
 
 
-def anual_ppd_clientes(f_fac, f_rep, anios=None) -> pd.DataFrame:
+def anual_ppd_clientes(
+    f_fac, f_rep, anios=None, facturas: pd.DataFrame | None = None
+) -> pd.DataFrame:
     """Facturación PPD vs. Complementos por año -Clientes-, con los MISMOS pasos que `modulo_ingresos()` (sin
     filtros de ejercicio, o sea todos los años de las facturas): `_facturas_cache` + `excluir_años_incompletos`,
     `_complementos_cache` (Cobro Efectivo por Fecha_Cobro: fecha de pago),
     `resumen_mensual` y `matriz_anual`. Los complementos NO se reasignan al año de su factura. Lanza KeyError si
     algún archivo no trae las columnas esperadas."""
-    facturas, _ = _facturas_cache(f_fac.name, f_fac.getvalue(), CODIGO_VERSION)
+    if facturas is None:
+        facturas, _ = _facturas_cache(
+            f_fac.name, f_fac.getvalue(), CODIGO_VERSION
+        )
     if anios is None:
         anios = obtener_anios_analisis(facturas)
     facturas, _ = excluir_años_incompletos(facturas, "Fecha", "Facturas", anios)
@@ -1167,13 +1177,21 @@ def anual_ppd_proveedores(f_fac, f_rep, anios=None) -> pd.DataFrame:
         m["\xa0\xa0\xa0\xa0Facturación PPD"], m["Complementos de Pago Recibidos"])
 
 
-def rep_mensual_clientes(f_fac, f_rep, anios=None) -> tuple[pd.Series | None, str | None]:
+def rep_mensual_clientes(
+    f_fac,
+    f_rep,
+    anios=None,
+    facturas: pd.DataFrame | None = None,
+) -> tuple[pd.Series | None, str | None]:
     """Complementos de Clientes por MES con los MISMOS pasos que `modulo_ingresos()` / `anual_ppd_clientes()`:
     `_complementos_cache` (Cobro Efectivo = Saldo Inicial − Saldo Final por Fecha_Cobro: fecha de pago),
     `excluir_años_incompletos` y solo los años de las facturas.
     Devuelve (serie 'Mes' -> importe | None, motivo | None)."""
     try:
-        facturas, _ = _facturas_cache(f_fac.name, f_fac.getvalue(), CODIGO_VERSION)
+        if facturas is None:
+            facturas, _ = _facturas_cache(
+                f_fac.name, f_fac.getvalue(), CODIGO_VERSION
+            )
         uuids_pue = _uuids_pue(facturas)   # cruce de UUIDs: el PUE ya se suma como factura, su REP no se suma otra vez
         if anios is None:
             anios = obtener_anios_analisis(facturas)
