@@ -7,6 +7,8 @@ import numpy as np
 import pandas as pd
 
 from core.finance_logic import (
+    _balance_documental_mensual,
+    _valor_mxn_facturas,
     anual_ppd_clientes,
     facturas_a_mxn,
     excluir_cfdis_divisas,
@@ -30,11 +32,13 @@ from core.loader import (
     emitidos_productos_sat,
     egresos_productos_sat,
     leer_archivo,
+    leer_complementos,
     leer_facturas,
     leer_facturas_egresos,
     materializar_archivos_subidos,
 )
 from utils import _ArchivoMem, _ContenidoEnDisco
+from views.income_view import _excluir_divisas_productos_emitidos
 
 
 class CurrencyConversionTests(unittest.TestCase):
@@ -145,6 +149,134 @@ class CurrencyConversionTests(unittest.TestCase):
             set(read_parquet.call_args.kwargs["columns"]),
             {"Clave", "RFC Emisor", "Fecha", "Importe"},
         )
+
+    def test_income_currency_filter_reads_each_product_part_with_two_columns(self):
+        first = pd.DataFrame({
+            "UUID CFDI Emitido": ["A"],
+            "Clave SAT": ["84121600"],
+            "Clave": ["not selected"],
+            "Unused": ["not loaded"],
+        })
+        second = pd.DataFrame({
+            "UUID CFDI Emitido": ["B", None],
+            "Clave SAT": ["841216", "84121600"],
+            "Unused": ["not loaded", "not loaded"],
+        })
+        archivo = _ArchivoMem(
+            "productos.parquet",
+            (
+                ("productos-1.parquet", self._parquet_bytes(first)),
+                ("productos-2.parquet", self._parquet_bytes(second)),
+            ),
+        )
+        facturas = pd.DataFrame({"UUID": ["A", "B", "C"]})
+        original_read_parquet = pd.read_parquet
+
+        with patch(
+            "core.loader.pd.read_parquet", wraps=original_read_parquet
+        ) as read_parquet:
+            resultado, estadisticas = _excluir_divisas_productos_emitidos(
+                facturas, archivo
+            )
+
+        self.assertEqual(len(read_parquet.call_args_list), 2)
+        for llamada in read_parquet.call_args_list:
+            self.assertEqual(
+                set(llamada.kwargs["columns"]),
+                {"UUID CFDI Emitido", "Clave SAT"},
+            )
+        self.assertEqual(resultado["UUID"].tolist(), ["C"])
+        self.assertEqual(estadisticas["partidas"], 3)
+        self.assertEqual(estadisticas["partidas_sin_uuid"], 1)
+        self.assertEqual(estadisticas["facturas_excluidas"], 2)
+
+    def test_balance_accepts_preaggregated_pue_without_changing_results(self):
+        facturas_ingresos = pd.DataFrame({
+            "UUID": ["I1", "I2"],
+            "Fecha y Hora": ["2025-01-12", "2025-02-05"],
+            "Total MXN TC": [100.0, 50.0],
+            "Estatus": ["Activo", "Activo"],
+            "Tipo Documento": ["Factura", "Factura"],
+            "Metodo de Pago": ["PUE", "PPD"],
+        })
+        facturas_egresos = pd.DataFrame({
+            "UUID": ["E1", "E2"],
+            "Fecha y Hora": ["2025-01-20", "2025-02-15"],
+            "Total MXN TC": [40.0, 30.0],
+            "Estatus": ["Activo", "Activo"],
+            "Tipo Documento": ["Factura", "Factura"],
+            "Metodo de Pago": ["PUE", "PPD"],
+        })
+        df_nomina = pd.DataFrame({
+            "Fecha de Pago": ["2025-01-31", "2025-02-28"],
+            "Total": [10.0, 10.0],
+            "Estatus": ["Activo", "Activo"],
+        })
+        rep_ing = (pd.Series(
+            [20.0], index=pd.PeriodIndex(["2025-01"], freq="M")
+        ), None)
+        rep_egr = (pd.Series(
+            [5.0], index=pd.PeriodIndex(["2025-02"], freq="M")
+        ), None)
+        valores_pue = (
+            _valor_mxn_facturas(facturas_ingresos, "PUE"),
+            _valor_mxn_facturas(facturas_egresos, "PUE"),
+        )
+
+        referencia = _balance_documental_mensual(
+            facturas_ingresos,
+            None,
+            facturas_egresos,
+            None,
+            df_nomina,
+            rep_ing=rep_ing,
+            rep_egr=rep_egr,
+            anios=(2025,),
+        )
+        optimizado = _balance_documental_mensual(
+            None,
+            None,
+            None,
+            None,
+            df_nomina,
+            rep_ing=rep_ing,
+            rep_egr=rep_egr,
+            anios=(2025,),
+            pue_precalculados=valores_pue,
+        )
+
+        pd.testing.assert_frame_equal(referencia["mensual"], optimizado["mensual"])
+        pd.testing.assert_frame_equal(referencia["cobertura"], optimizado["cobertura"])
+        self.assertEqual(referencia["balance_total"], optimizado["balance_total"])
+        self.assertEqual(
+            referencia["n_excluidas_moneda"],
+            optimizado["n_excluidas_moneda"],
+        )
+
+    def test_complement_reader_preserves_values_and_filters_with_reduced_intermediates(self):
+        source = (
+            b"UUID,Saldo Inicial,Saldo Final,Fecha de Pago,Estatus,RFC Emisor,"
+            b"Documento Relacionado,Forma de Pago\n"
+            b"P1,100,0,2025-02-01,Activo,AAA010101AAA,ref-1,03\n"
+            b"P2,50,75,2025-01-01,Vigente,BBB010101BBB,ref-2,01\n"
+            b"P3,200,0,2025-03-01,Cancelado,CCC010101CCC,ref-3,03\n"
+            b"P4,broken,0,2025-04-01,Activo,DDD010101DDD,ref-4,03\n"
+        )
+
+        resultado, avisos = leer_complementos("complementos.csv", source)
+
+        self.assertEqual(
+            resultado.columns.tolist(),
+            [
+                "UUID", "RFC_Emisor", "Fecha_Cobro", "Saldo_Inicial",
+                "Saldo_Final", "Cobro_Efectivo", "UUID_DR", "Forma_Pago",
+            ],
+        )
+        self.assertEqual(resultado["UUID"].tolist(), ["P2", "P1"])
+        self.assertEqual(resultado["Cobro_Efectivo"].tolist(), [-25.0, 100.0])
+        self.assertEqual(resultado["UUID_DR"].tolist(), ["REF-2", "REF-1"])
+        self.assertTrue(any("1 filas descartadas por Estatus" in aviso for aviso in avisos))
+        self.assertTrue(any("1 filas con" in aviso for aviso in avisos))
 
     def test_columnas_archivo_parquet_reads_schema_without_loading_rows(self):
         source = pd.DataFrame({

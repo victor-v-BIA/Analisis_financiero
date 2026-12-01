@@ -719,7 +719,8 @@ def _nomina_ingresos_mensual_mxn(df: pd.DataFrame) -> tuple[pd.Series | None, st
 
 
 def _balance_documental_mensual(df_fac_ing, df_pago_ing, df_fac_egr, df_pago_egr, df_nomina,
-                                rep_ing=None, rep_egr=None, anios=None) -> dict:
+                                rep_ing=None, rep_egr=None, anios=None,
+                                pue_precalculados=None) -> dict:
     """Balance documental estimado mensual = Cobros estimados (facturas PUE de Ingresos por fecha de emisión
     + Complementos de Pago de Ingresos por fecha de pago) − Pagos estimados a proveedores (mismo criterio en
     Egresos) − Nómina neta documentada (por fecha de pago).
@@ -747,9 +748,14 @@ def _balance_documental_mensual(df_fac_ing, df_pago_ing, df_fac_egr, df_pago_egr
     un cálculo macro independiente- para que el KPI acumulado y la suma de los meses mostrados coincidan por
     construcción.
     """
-    pue_ing, motivo_cobros_pue, excl_ing = _valor_mxn_facturas(df_fac_ing, "PUE")
+    if pue_precalculados is None:
+        pue_ing, motivo_cobros_pue, excl_ing = _valor_mxn_facturas(df_fac_ing, "PUE")
+        pue_egr, motivo_pagos_pue, excl_egr = _valor_mxn_facturas(df_fac_egr, "PUE")
+    else:
+        (pue_ing, motivo_cobros_pue, excl_ing), (
+            pue_egr, motivo_pagos_pue, excl_egr
+        ) = pue_precalculados
     rep_ing, motivo_cobros_rep = rep_ing if rep_ing is not None else _rep_mensual_mxn(df_pago_ing)
-    pue_egr, motivo_pagos_pue, excl_egr = _valor_mxn_facturas(df_fac_egr, "PUE")
     rep_egr, motivo_pagos_rep = rep_egr if rep_egr is not None else _rep_mensual_mxn(df_pago_egr)
     nomina, motivo_nomina = _nomina_mensual_mxn(df_nomina)
 
@@ -1214,12 +1220,21 @@ def rep_mensual_clientes(
     return rep.groupby(rep["Fecha_Cobro"].dt.to_period("M"))["Cobro_Efectivo"].sum(), None
 
 
-def rep_mensual_proveedores(f_fac, f_rep, anios=None,
-                            uuids_excluir_divisas: set[str] | None = None) -> tuple[pd.Series | None, str | None]:
+def rep_mensual_proveedores(
+    f_fac,
+    f_rep,
+    anios=None,
+    uuids_excluir_divisas: set[str] | None = None,
+    facturas: pd.DataFrame | None = None,
+    pagos: pd.DataFrame | None = None,
+) -> tuple[pd.Series | None, str | None]:
     """Complementos de Proveedores por MES con los MISMOS pasos que `modulo_egresos()` / `anual_ppd_proveedores()`:
     `preparar_complementos_egresos` (Monto MXN por su propia fecha: Fecha Pago) y solo los años de la facturación recibida (`excluir_años_incompletos`)."""
     try:
-        facturas, _ = _facturas_egresos_cache(f_fac.name, f_fac.getvalue(), CODIGO_VERSION)
+        if facturas is None:
+            facturas, _ = _facturas_egresos_cache(
+                f_fac.name, f_fac.getvalue(), CODIGO_VERSION
+            )
         uuids_pue = _uuids_pue(facturas)   # cruce de UUIDs: el PUE ya se suma como factura, su REP no se suma otra vez
         if anios is None:
             anios = obtener_anios_analisis(None, facturas)
@@ -1228,7 +1243,13 @@ def rep_mensual_proveedores(f_fac, f_rep, anios=None,
         return None, e.args[0]
     ejercicios = sorted(int(a) for a in anios)
     nombre_fecha = "Fecha Pago"
-    df_rep = cargar_base(f_rep)
+    df_rep = pagos if pagos is not None else cargar_base(
+        f_rep,
+        columnas_objetivo={
+            "Monto MXN", "Fecha Pago", "Fecha de Pago", "Estatus",
+            "Documento Relacionado", "UUID DR", "Saldo Inicial", "Saldo Final",
+        },
+    )
     col_monto, col_fecha = buscar_columna(df_rep.columns, "Monto MXN"), buscar_columna(df_rep.columns, nombre_fecha)
     faltantes = [n for n, c in (("Monto MXN", col_monto), (nombre_fecha, col_fecha)) if c is None]
     if faltantes:

@@ -805,46 +805,70 @@ def leer_complementos(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.Data
     
     if "Estatus" in df.columns:
         estatus = df["Estatus"].astype(str).str.strip().str.upper()
-        df = df[estatus.isin(["ACTIVO", "VIGENTE"])].copy()
-        # Optimización de RAM
-        df["Estatus"] = df["Estatus"].astype("category")
+        vigentes = estatus.isin(["ACTIVO", "VIGENTE"])
+        df = df.loc[vigentes]
+        df.drop(columns=["Estatus"], inplace=True)
+        del estatus, vigentes
         avisos.append(f"{etiqueta}: {n0 - len(df)} filas descartadas por Estatus distinto de 'Activo'/'Vigente'.")
         
-    if "RFC Emisor" not in df.columns:
-        df = df.assign(**{"RFC Emisor": ""})
+    col_rfc = buscar_columna(df.columns, "RFC Emisor")
+    if col_rfc is None:
         avisos.append(f"{etiqueta}: la base no trae 'RFC Emisor'; los cobros no se pueden filtrar por RFC.")
-        
-    if "UUID DR" not in df.columns:
-        df = df.assign(**{"UUID DR": ""})
 
     col_fecha = next(iter(COL_FECHA_REP))
-    df = df.assign(Fecha_Cobro=a_fecha(df[col_fecha]),
-                   Saldo_Inicial=a_numero(df["Saldo Inicial"]),
-                   Saldo_Final=a_numero(df["Saldo Final"]))
-                   
-    ilegibles = df["Fecha_Cobro"].isna() | df["Saldo_Inicial"].isna() | df["Saldo_Final"].isna()
+    fechas = a_fecha(df[col_fecha])
+    saldo_inicial = a_numero(df["Saldo Inicial"])
+    saldo_final = a_numero(df["Saldo Final"])
+    ilegibles = fechas.isna() | saldo_inicial.isna() | saldo_final.isna()
     if ilegibles.any():
-        avisos.append(f"{etiqueta}: {ilegibles.sum()} filas con '{col_fecha}' o saldos ilegibles descartadas.")
-        df = df[~ilegibles]
+        avisos.append(
+            f"{etiqueta}: {int(ilegibles.sum())} filas con '{col_fecha}' o saldos ilegibles descartadas."
+        )
 
-    df = df.assign(Cobro_Efectivo=(df["Saldo_Inicial"] - df["Saldo_Final"]).round(2))
-    negativos = df["Cobro_Efectivo"] < 0
+    validas = ~ilegibles
+    cobro_efectivo = (saldo_inicial - saldo_final).round(2)
+    negativos = cobro_efectivo.loc[validas] < 0
     if negativos.any():
         avisos.append(f"{etiqueta}: {negativos.sum()} filas con Saldo Final mayor al Saldo Inicial "
-                      f"(cobro negativo de ${df.loc[negativos, 'Cobro_Efectivo'].sum():,.2f}); se conservan.")
-    avisos.append(f"{etiqueta}: {n0} filas leídas, {len(df)} válidas, {df['UUID'].nunique()} complementos únicos "
-                  f"(fecha que rige: {col_fecha}).")
+                      f"(cobro negativo de ${cobro_efectivo.loc[validas].loc[negativos].sum():,.2f}); se conservan.")
 
+    col_uuid_dr = buscar_columna(df.columns, "UUID DR")
     col_forma = buscar_columna(df.columns, "Forma de Pago")
-    # Convertimos Forma de Pago a categoría porque se repiten mucho los códigos (03, 01, etc.)
-    df = df.assign(Forma_Pago=df[col_forma].astype("category") if col_forma is not None else "")
-    
-    df = (df[["UUID", "RFC Emisor", "Fecha_Cobro", "Saldo_Inicial", "Saldo_Final", "Cobro_Efectivo", "UUID DR", "Forma_Pago"]]
-          .rename(columns={"RFC Emisor": "RFC_Emisor", "UUID DR": "UUID_DR"})
-          .assign(UUID_DR=lambda d: d["UUID_DR"].astype(str).str.strip().str.upper())
-          .sort_values("Fecha_Cobro", kind="stable").reset_index(drop=True))
-    
-    return df, avisos
+    indice_salida = df.index[validas]
+    uuid_dr = (
+        df.loc[validas, col_uuid_dr]
+        if col_uuid_dr is not None
+        else pd.Series("", index=indice_salida, dtype="object")
+    )
+    forma_pago = (
+        df.loc[validas, col_forma].astype("category")
+        if col_forma is not None
+        else pd.Series("", index=indice_salida, dtype="object")
+    )
+    salida = pd.DataFrame({
+        "UUID": df.loc[validas, "UUID"],
+        "RFC_Emisor": (
+            df.loc[validas, col_rfc]
+            if col_rfc is not None
+            else pd.Series("", index=indice_salida, dtype="object")
+        ),
+        "Fecha_Cobro": fechas.loc[validas],
+        "Saldo_Inicial": saldo_inicial.loc[validas],
+        "Saldo_Final": saldo_final.loc[validas],
+        "Cobro_Efectivo": cobro_efectivo.loc[validas],
+        "UUID_DR": uuid_dr.astype(str).str.strip().str.upper(),
+        "Forma_Pago": forma_pago,
+    }, index=indice_salida)
+    avisos.append(
+        f"{etiqueta}: {n0} filas leídas, {len(salida)} válidas, "
+        f"{salida['UUID'].nunique()} complementos únicos (fecha que rige: {col_fecha})."
+    )
+    salida = salida.sort_values("Fecha_Cobro", kind="stable").reset_index(drop=True)
+    del df, fechas, saldo_inicial, saldo_final, cobro_efectivo, ilegibles
+    del validas, negativos, uuid_dr, forma_pago
+    gc.collect()
+    _liberar_memoria_arrow()
+    return salida, avisos
 
 def preparar_complementos_egresos(df_rep: pd.DataFrame, col_monto: str, col_fecha: str) -> pd.DataFrame:
     """Complementos de Egresos (Base PAGO) con 'Monto_Num' (Monto MXN limpio, ya en MXN), 'Año' y 'Mes'
@@ -1514,45 +1538,162 @@ def _balance_cache_data(
 ) -> dict:
     """Sección 2: carga de las 5 bases, complementos mensuales (`rep_mensual_*`) y `_balance_documental_mensual`, todo
     en caché (el cambio de radio/selector no recalcula nada)."""
-    from core.finance_logic import (excluir_cfdis_divisas, rep_mensual_clientes, rep_mensual_proveedores,
-                                    _balance_documental_mensual)
+    from core.finance_logic import (
+        _balance_documental_mensual,
+        _valor_mxn_facturas,
+        excluir_cfdis_divisas,
+        rep_mensual_clientes,
+        rep_mensual_proveedores,
+    )
 
     f_fi, f_pi, f_fe, f_pe = (_ArchivoMem(*a) for a in (_fac_ing, _pago_ing, _fac_egr, _pago_egr))
-    df_fac_ing, df_pago_ing = cargar_base(f_fi), cargar_base(f_pi)
-    df_fac_egr = cargar_base(f_fe).rename(columns={"Fecha": "Fecha y Hora"})
-    df_pago_egr = cargar_base(f_pe).rename(columns={"Documento Relacionado": "UUID DR"})
+    log_paso("Dashboard Ejecutivo | Balance mensual | Inicio de lecturas reducidas")
+    facturas_ing = _facturas_ing
+    if facturas_ing is None:
+        facturas_ing, _ = _facturas_cache(
+            f_fi.name, f_fi.getvalue(), version
+        )
+    facturas_egr, _ = _facturas_egresos_cache(
+        f_fe.name, f_fe.getvalue(), version
+    )
+
     uuids_divisas: set[str] = set()
     estadisticas_divisas = None
     pagos_divisas_excluidos = 0
     relacion_pago_disponible = True
     if _productos is not None:
-        facturas_egr, _ = leer_facturas_egresos(f_fe.name, f_fe.getvalue())
         nombre_productos, contenido_productos = _productos
-        productos = leer_archivo(nombre_productos, contenido_productos)
-        _, uuids_divisas, estadisticas_divisas = excluir_cfdis_divisas(facturas_egr, productos)
-        if uuids_divisas:
-            columna_uuid = buscar_columna(df_fac_egr.columns, "UUID")
-            if columna_uuid is None:
-                raise KeyError("La Facturación Recibida no incluye la columna 'UUID'.")
-            uuid_facturas = df_fac_egr[columna_uuid].fillna("").astype(str).str.strip().str.upper()
-            df_fac_egr = df_fac_egr.loc[~uuid_facturas.isin(uuids_divisas)]
+        productos = leer_archivo(
+            nombre_productos,
+            contenido_productos,
+            columnas_objetivo={"Clave", "RFC Emisor", "Fecha", "Importe"},
+        )
+        log_df(
+            f"Dashboard Ejecutivo | Balance mensual | Productos de egresos: {nombre_productos}",
+            productos,
+        )
+        _, uuids_divisas, estadisticas_divisas = excluir_cfdis_divisas(
+            facturas_egr, productos
+        )
+        del productos
+        _liberar_memoria_arrow()
 
-            columna_relacion = (buscar_columna(df_pago_egr.columns, "UUID DR")
-                                or buscar_columna(df_pago_egr.columns, "Documento Relacionado"))
-            if columna_relacion is None:
-                relacion_pago_disponible = False
-            else:
-                uuid_relacionados = df_pago_egr[columna_relacion].fillna("").astype(str).str.strip().str.upper()
-                excluir_pagos = uuid_relacionados.isin(uuids_divisas)
-                pagos_divisas_excluidos = int(excluir_pagos.sum())
-                df_pago_egr = df_pago_egr.loc[~excluir_pagos]
-    rep_ing = rep_mensual_clientes(
-        f_fi, f_pi, anios, facturas=_facturas_ing
+    columnas_balance_facturas = {
+        "Fecha y Hora", "Fecha", "Total MXN TC", "Total", "Subtotal MXN TC",
+        "SubTotal", "Subtotal", "Estatus", "Tipo Documento", "Tipo de documento",
+        "Tipo de Comprobante", "Metodo de Pago", "Método de Pago", "Moneda",
+        "Tipo de Cambio",
+    }
+    log_paso("Dashboard Ejecutivo | Balance mensual | Lectura mínima de facturas emitidas")
+    df_fac_ing = leer_archivo(
+        f_fi.name, f_fi.getvalue(),
+        columnas_objetivo=columnas_balance_facturas,
     )
-    rep_egr = rep_mensual_proveedores(f_fe, f_pe, anios, uuids_excluir_divisas=uuids_divisas)
+    log_df("Dashboard Ejecutivo | Balance mensual | Facturas emitidas mínimas", df_fac_ing)
+    pue_ing = _valor_mxn_facturas(df_fac_ing, "PUE")
+    log_df(
+        "Dashboard Ejecutivo | Balance mensual | PUE ingresos agregado",
+        pue_ing[0].to_frame("Total") if pue_ing[0] is not None else pd.DataFrame(),
+    )
+    del df_fac_ing
+    _liberar_memoria_arrow()
+
+    log_paso("Dashboard Ejecutivo | Balance mensual | Lectura mínima de facturas recibidas")
+    df_fac_egr = leer_archivo(
+        f_fe.name, f_fe.getvalue(),
+        columnas_objetivo=columnas_balance_facturas | {"UUID"},
+    )
+    if uuids_divisas:
+        columna_uuid = buscar_columna(df_fac_egr.columns, "UUID")
+        if columna_uuid is None:
+            raise KeyError("La Facturación Recibida no incluye la columna 'UUID'.")
+        uuid_facturas = (
+            df_fac_egr[columna_uuid].fillna("").astype(str).str.strip().str.upper()
+        )
+        df_fac_egr = df_fac_egr.loc[~uuid_facturas.isin(uuids_divisas)]
+    log_df("Dashboard Ejecutivo | Balance mensual | Facturas recibidas mínimas", df_fac_egr)
+    pue_egr = _valor_mxn_facturas(df_fac_egr, "PUE")
+    log_df(
+        "Dashboard Ejecutivo | Balance mensual | PUE egresos agregado",
+        pue_egr[0].to_frame("Total") if pue_egr[0] is not None else pd.DataFrame(),
+    )
+    del df_fac_egr
+    _liberar_memoria_arrow()
+
+    log_paso("Dashboard Ejecutivo | Balance mensual | Inicio de complementos de clientes")
+    rep_ing = rep_mensual_clientes(f_fi, f_pi, anios, facturas=facturas_ing)
+    log_paso("Dashboard Ejecutivo | Balance mensual | Fin de complementos de clientes")
+
+    columnas_pago_egr = {
+        "Monto MXN", "Fecha Pago", "Fecha de Pago", "Estatus",
+        "Documento Relacionado", "UUID DR", "Saldo Inicial", "Saldo Final",
+    }
+    log_paso("Dashboard Ejecutivo | Balance mensual | Lectura mínima de pagos de proveedores")
+    df_pago_egr = leer_archivo(
+        f_pe.name, f_pe.getvalue(), columnas_objetivo=columnas_pago_egr
+    )
+    if uuids_divisas:
+        columna_relacion = (
+            buscar_columna(df_pago_egr.columns, "UUID DR")
+            or buscar_columna(df_pago_egr.columns, "Documento Relacionado")
+        )
+        if columna_relacion is None:
+            relacion_pago_disponible = False
+        else:
+            uuid_relacionados = (
+                df_pago_egr[columna_relacion]
+                .fillna("")
+                .astype(str)
+                .str.strip()
+                .str.upper()
+            )
+            excluir_pagos = uuid_relacionados.isin(uuids_divisas)
+            pagos_divisas_excluidos = int(excluir_pagos.sum())
+            df_pago_egr = df_pago_egr.loc[~excluir_pagos]
+    log_df("Dashboard Ejecutivo | Balance mensual | Pagos de proveedores mínimos", df_pago_egr)
+    log_paso("Dashboard Ejecutivo | Balance mensual | Inicio de complementos de proveedores")
+    rep_egr = rep_mensual_proveedores(
+        f_fe,
+        f_pe,
+        anios,
+        uuids_excluir_divisas=uuids_divisas,
+        facturas=facturas_egr,
+        pagos=df_pago_egr,
+    )
+    log_paso("Dashboard Ejecutivo | Balance mensual | Fin de complementos de proveedores")
+
+    df_pago_ing = None
+    if rep_ing[0] is None:
+        df_pago_ing = leer_archivo(
+            f_pi.name,
+            f_pi.getvalue(),
+            columnas_objetivo={
+                "Fecha de Pago", "Fecha Pago", "Estatus", "Monto MXN",
+                "Saldo Inicial", "Saldo Final",
+            },
+        )
+        log_df(
+            "Dashboard Ejecutivo | Balance mensual | Pagos de clientes mínimos para respaldo",
+            df_pago_ing,
+        )
+
+    df_nomina = leer_archivo(
+        _nomina[0],
+        _nomina[1],
+        columnas_objetivo={"Fecha de Pago", "Fecha Pago", "Total", "Estatus"},
+    )
+    log_df("Dashboard Ejecutivo | Balance mensual | Nómina mínima", df_nomina)
     balance = _balance_documental_mensual(
-        df_fac_ing, df_pago_ing, df_fac_egr, df_pago_egr, cargar_base(_ArchivoMem(*_nomina)),
-        rep_ing=rep_ing, rep_egr=rep_egr, anios=anios)
+        None,
+        df_pago_ing,
+        None,
+        df_pago_egr,
+        df_nomina,
+        rep_ing=rep_ing,
+        rep_egr=rep_egr,
+        anios=anios,
+        pue_precalculados=(pue_ing, pue_egr),
+    )
     if estadisticas_divisas is not None:
         balance["divisas"] = {
             **estadisticas_divisas,
@@ -1561,6 +1702,13 @@ def _balance_cache_data(
             "complementos_excluidos": pagos_divisas_excluidos,
             "relacion_pago_disponible": relacion_pago_disponible,
         }
+    if balance["mensual"] is not None:
+        log_df("Dashboard Ejecutivo | Balance mensual | Resultado", balance["mensual"])
+    del df_pago_egr, df_nomina, facturas_egr
+    if df_pago_ing is not None:
+        del df_pago_ing
+    gc.collect()
+    _liberar_memoria_arrow()
     return balance
 
 

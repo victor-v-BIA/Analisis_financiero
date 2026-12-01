@@ -3,6 +3,7 @@
 Contiene la vista completa de Facturación Emitida e
 Ingresos Corporativos (incluyendo su Vista Económica y concentraciones).
 '''
+import gc
 import streamlit as st
 import plotly.graph_objects as go
 import pandas as pd
@@ -19,7 +20,8 @@ from components.charts import (_grafica_ingresos_gastos,
 
 from core.loader import (obtener_anios_analisis, _facturas_cache, excluir_años_incompletos,
                          _complementos_cache, _facturas_egresos_cache, cargar_base,
-                         preparar_complementos_egresos, _facturacion_anual_cache, _cargar_bases_economicas)
+                         preparar_complementos_egresos, _facturacion_anual_cache, _cargar_bases_economicas,
+                         _columnas_archivo, _liberar_memoria_arrow, leer_archivo)
 
 from config import (CODIGO_VERSION, REP_VACIO, VISTAS_MODULO, NOMBRE_FECHA,
                     AYUDA_TOTAL, CSS_VISTA_ECONOMICA, ETIQUETA_SELECTOR_SERIE,
@@ -29,8 +31,96 @@ from core.finance_logic import (resumen_mensual, ncr_por_año, complementos_vige
                                 _total_facturado_ppd_vigente, diferencia_ppd,
                                 matriz_anual, _preparar_concentracion, _pagos_por_factura,
                                 _anio_base, _rebase, _desglose_cobros,_resumen_metodo_cobro_global,
-                                _resumen_metodo_cobro, facturas_a_mxn,_nomina_ingresos_mensual_mxn,
-                                excluir_cfdis_divisas_emitidos)
+                                _resumen_metodo_cobro, facturas_a_mxn,_nomina_ingresos_mensual_mxn)
+from debug_log import log_df, log_paso
+
+
+def _excluir_divisas_productos_emitidos(
+    facturas: pd.DataFrame, archivo_productos
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    nombre, contenido = _nb(archivo_productos)
+    if (
+        isinstance(contenido, (list, tuple))
+        and contenido
+        and all(isinstance(parte, (list, tuple)) and len(parte) == 2 for parte in contenido)
+    ):
+        partes = contenido
+    else:
+        partes = ((nombre, contenido),)
+
+    uuids_divisas: set[str] = set()
+    cantidad_partidas = 0
+    partidas_sin_uuid = 0
+
+    for nombre_parte, contenido_parte in partes:
+        columnas_disponibles = _columnas_archivo(
+            nombre_parte, contenido_parte, CODIGO_VERSION
+        )
+        columna_clave = (
+            buscar_columna(columnas_disponibles, "Clave SAT")
+            or buscar_columna(columnas_disponibles, "Clave")
+        )
+        columna_uuid = buscar_columna(columnas_disponibles, "UUID CFDI Emitido")
+        if columna_clave is None or columna_uuid is None:
+            faltantes = [
+                nombre_columna
+                for nombre_columna, columna in (
+                    ("Clave SAT o Clave", columna_clave),
+                    ("UUID CFDI Emitido", columna_uuid),
+                )
+                if columna is None
+            ]
+            raise ValueError(
+                f"Faltan columnas requeridas en el archivo de productos emitidos: {faltantes}"
+            )
+
+        log_paso(f"Ingresos | Lectura recortada de productos emitidos: {nombre_parte}")
+        productos = leer_archivo(
+            nombre_parte,
+            contenido_parte,
+            columnas_objetivo={columna_clave, columna_uuid},
+        )
+        log_df(f"Ingresos | Productos emitidos leídos: {nombre_parte}", productos)
+        columna_clave = buscar_columna(productos.columns, columna_clave)
+        columna_uuid = buscar_columna(productos.columns, columna_uuid)
+        if columna_clave is None or columna_uuid is None:
+            raise ValueError(
+                f"No se pudieron leer las columnas requeridas del archivo {nombre_parte}."
+            )
+
+        claves = (
+            productos[columna_clave]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+            .str.replace(r"\.0$", "", regex=True)
+        )
+        partidas = productos.loc[claves.str.startswith("841216", na=False)]
+        cantidad_partidas += len(partidas)
+        uuids = (
+            partidas[columna_uuid]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+            .str.upper()
+        )
+        validos = ~uuids.isin({"", "NAN", "NONE", "<NA>"})
+        partidas_sin_uuid += int((~validos).sum())
+        uuids_divisas.update(uuids.loc[validos])
+        del productos, claves, partidas, uuids, validos
+        gc.collect()
+        _liberar_memoria_arrow()
+
+    uuid_facturas = (
+        facturas["UUID"].fillna("").astype(str).str.strip().str.upper()
+    )
+    excluir = uuid_facturas.isin(uuids_divisas)
+    resultado = facturas.loc[~excluir].copy()
+    return resultado, {
+        "partidas": cantidad_partidas,
+        "partidas_sin_uuid": partidas_sin_uuid,
+        "facturas_excluidas": int(excluir.sum()),
+    }
 
 
 def _figura_ingresos_egresos(periodos: pd.PeriodIndex, ingresos: pd.Series,
@@ -531,9 +621,8 @@ def _vista_economica(lado: str, f_ingresos_fac, f_egresos_fac, ejercicios, anios
         facturas_ingresos = ingresos_facturas
         if file_ingresos_productos is not None:
             try:
-                productos_emitidos = cargar_base(file_ingresos_productos)
-                facturas_ingresos, _, estadisticas_divisas = excluir_cfdis_divisas_emitidos(
-                    facturas_ingresos, productos_emitidos
+                facturas_ingresos, estadisticas_divisas = _excluir_divisas_productos_emitidos(
+                    facturas_ingresos, file_ingresos_productos
                 )
             except (KeyError, ValueError) as exc:
                 st.error(
