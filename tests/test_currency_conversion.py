@@ -1,4 +1,5 @@
 from io import BytesIO
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -24,8 +25,10 @@ from core.loader import (
     anios_5_archivos,
     emitidos_productos_sat,
     egresos_productos_sat,
+    leer_archivo,
     leer_facturas,
     leer_facturas_egresos,
+    materializar_archivos_subidos,
 )
 from utils import _ArchivoMem
 
@@ -36,6 +39,51 @@ class CurrencyConversionTests(unittest.TestCase):
         archivo = BytesIO()
         df.to_parquet(archivo, index=False)
         return archivo.getvalue()
+
+    def test_uploaded_file_is_hashed_and_written_once_per_file_id(self):
+        class UploadedFile(BytesIO):
+            name = "sample.csv"
+            file_id = "upload-1"
+            size = 25
+
+            def __init__(self, content):
+                super().__init__(content)
+                self.read_calls = 0
+
+            def read(self, size=-1):
+                self.read_calls += 1
+                return super().read(size)
+
+        uploaded = UploadedFile(b"UUID,Unused\nA,some-value\n")
+        session_state = {}
+        with TemporaryDirectory() as temp_dir:
+            with (
+                patch("core.loader.tempfile.gettempdir", return_value=temp_dir),
+                patch("core.loader.st.session_state", session_state),
+            ):
+                primero = materializar_archivos_subidos(
+                    [uploaded], scope="test"
+                )[0]
+                lecturas_iniciales = uploaded.read_calls
+                segundo = materializar_archivos_subidos(
+                    [uploaded], scope="test"
+                )[0]
+
+                self.assertEqual(uploaded.read_calls, lecturas_iniciales)
+                self.assertEqual(
+                    primero.contenido.file_hash, segundo.contenido.file_hash
+                )
+                self.assertTrue(primero.contenido.path.is_file())
+                resultado = leer_archivo(
+                    primero.name,
+                    primero.getvalue(),
+                    columnas_objetivo={"UUID"},
+                )
+                self.assertEqual(resultado.columns.tolist(), ["UUID"])
+                self.assertEqual(resultado["UUID"].tolist(), ["A"])
+
+                materializar_archivos_subidos([], scope="test")
+                self.assertFalse(primero.contenido.path.exists())
 
     def test_parquet_reader_passes_only_requested_columns_to_pandas(self):
         source = pd.DataFrame({

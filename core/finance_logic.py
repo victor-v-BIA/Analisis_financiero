@@ -19,6 +19,7 @@ from core.loader import (_facturas_cache,excluir_años_incompletos,
 
 from utils import(_resolver_fecha_pagos, a_fecha, _mxn, _nombre_abreviado, a_numero,
                   _columna_unica,buscar_columna, _rango_meses_texto, _monto_por_cuota)
+from debug_log import log_df, log_paso
 
 
 def resumen_mensual(facturas: pd.DataFrame, complementos: pd.DataFrame, ejercicios: list[int]) -> pd.DataFrame:
@@ -1140,8 +1141,11 @@ def anual_ppd_clientes(
     if anios is None:
         anios = obtener_anios_analisis(facturas)
     facturas, _ = excluir_años_incompletos(facturas, "Fecha", "Facturas", anios)
+    log_paso("PPD ingresos | Inicio de lectura de complementos")
     rep_total, _ = _complementos_cache(f_rep.name, f_rep.getvalue(), CODIGO_VERSION)
+    log_df("PPD ingresos | Complementos normalizados", rep_total)
     rep_total, _ = excluir_años_incompletos(rep_total, "Fecha_Cobro", "Complementos de pago", anios)
+    log_paso("PPD ingresos | Fin de lectura y filtro de complementos")
     if facturas.empty:
         return _armar_anual_ppd(pd.Series(dtype=float), pd.Series(dtype=float))
     ejercicios = sorted(int(a) for a in anios)   # eje canónico: los 5 años (un año sin movimientos queda en 0.0)
@@ -1164,13 +1168,16 @@ def anual_ppd_proveedores(f_fac, f_rep, anios=None) -> pd.DataFrame:
         return _armar_anual_ppd(pd.Series(dtype=float), pd.Series(dtype=float))
     ejercicios = sorted(int(a) for a in anios)   # eje canónico: los 5 años (un año sin movimientos queda en 0.0)
     nombre_fecha = "Fecha Pago"
+    log_paso("PPD egresos | Inicio de lectura de complementos")
     df_rep = cargar_base(f_rep)
+    log_df("PPD egresos | Complementos cargados", df_rep)
     col_monto, col_fecha = buscar_columna(df_rep.columns, "Monto MXN"), buscar_columna(df_rep.columns, nombre_fecha)
     faltantes = [n for n, c in (("Monto MXN", col_monto), (nombre_fecha, col_fecha)) if c is None]
     if faltantes:
         raise KeyError(f"Faltan columnas: {faltantes}. Columnas encontradas: {list(df_rep.columns)}")
     df_rep = preparar_complementos_egresos(df_rep, col_monto, col_fecha)
     rep_por_año = df_rep[df_rep["Año"].isin(ejercicios)].groupby("Año")["Monto_Num"].sum()
+    log_paso("PPD egresos | Fin de agregación de complementos")
     m = matriz_anual_egresos(facturas, rep_por_año, ncr_por_año_egresos(facturas), pd.Series(dtype=float),
                              ejercicios)
     return _armar_anual_ppd(

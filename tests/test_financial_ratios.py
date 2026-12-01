@@ -1,5 +1,7 @@
 import io
+import tempfile
 import unittest
+from pathlib import Path
 
 import pandas as pd
 from pypdf import PdfReader
@@ -15,7 +17,8 @@ from components.pdf_generator import (
     _financial_ratio_cards_table,
     generate_modular_pdf,
 )
-from core.financial_ratios import _normalizar_tabla_razones
+from core.financial_ratios import _normalizar_tabla_razones, _razones_cache
+from utils import _ContenidoEnDisco
 
 
 class FinancialRatiosTests(unittest.TestCase):
@@ -43,6 +46,21 @@ class FinancialRatiosTests(unittest.TestCase):
             2026: [1.6, 1.05, None, None, 0.49, None, None, 0.95, 0.10, 0.18, 101, 0.13],
         })
         self.ratios = _normalizar_tabla_razones(self.source)
+
+    def test_financial_ratios_cache_reads_disk_upload_reference(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "financial-ratios.csv"
+            path.write_text(
+                "Categoría,2025\nliquidity > current_ratio,1.25\n",
+                encoding="utf-8",
+            )
+            razones = _razones_cache(
+                path.name,
+                _ContenidoEnDisco(path, "test-file-hash"),
+                "test-version",
+            )
+
+        self.assertEqual(razones.at["current_ratio", 2025], 1.25)
 
     def test_parser_keeps_recent_years_and_valid_zero_values(self):
         self.assertEqual(list(self.ratios.columns), [2022, 2023, 2024, 2025, 2026])

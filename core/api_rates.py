@@ -179,7 +179,9 @@ def _archivos_fix(archivo) -> tuple[tuple[str, bytes], ...]:
             bytes_archivo = parte.getvalue()
         else:
             bytes_archivo = parte
-        if not isinstance(bytes_archivo, bytes):
+        if not isinstance(bytes_archivo, bytes) and not (
+            hasattr(bytes_archivo, "path") and hasattr(bytes_archivo, "file_hash")
+        ):
             raise TypeError("El archivo FIX debe contener datos binarios.")
         archivos.append((nombre, bytes_archivo))
     return tuple(archivos)

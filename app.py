@@ -56,6 +56,9 @@ def _huella_archivos_validacion(tipos_archivo: dict) -> str:
             if hasattr(archivo, "id"):
                 huella.update(str(archivo.id).encode("utf-8"))
                 continue
+            if hasattr(archivo, "contenido"):
+                huella.update(archivo.contenido.file_hash.encode("ascii"))
+                continue
             contenido = archivo.getvalue() if hasattr(archivo, "getvalue") else archivo
             if isinstance(contenido, bytes):
                 huella.update(hashlib.sha256(contenido).digest())
@@ -91,6 +94,9 @@ def _clasificar_nombre_archivo(nombre: str) -> str | None:
 
 
 def _reiniciar_diagnostico() -> None:
+    from core.loader import materializar_archivos_subidos
+
+    materializar_archivos_subidos([], scope="main")
     st.cache_data.clear()
     for k in list(st.session_state.keys()):
         del st.session_state[k]
@@ -237,6 +243,13 @@ def main() -> None:
                     tipos_archivo[tipo].append(f)
                 archivos_listos = True
                 st.session_state['paso_completado'] = True
+
+            from core.loader import materializar_archivos_subidos
+
+            tipos_archivo = {
+                tipo: materializar_archivos_subidos(archivos)
+                for tipo, archivos in tipos_archivo.items()
+            }
 
         if st.button("Limpiar Diagnóstico y Reiniciar"):
             _reiniciar_diagnostico()

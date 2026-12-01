@@ -4,11 +4,39 @@ Funciones de propósito general para formateo, normalización de textos, convers
 import unicodedata
 import pandas as pd
 import re
+from dataclasses import dataclass
+from pathlib import Path
 from config import (_PARENTESIS,_GRUPO_FINANCIERO_FINAL,
                       _SUFIJOS_CORPORATIVOS,_CONECTORES_MINUSCULA,
                       COL_FECHA_REP,MESES_ES)
 
-ContenidoArchivo = bytes | tuple[tuple[str, bytes], ...]
+
+@dataclass(frozen=True)
+class _ContenidoEnDisco:
+    path: Path
+    file_hash: str
+
+    def __fspath__(self) -> str:
+        return str(self.path)
+
+
+class _ArchivoSubidoEnDisco:
+    def __init__(
+        self, name: str, file_id: str, path: Path, file_hash: str
+    ) -> None:
+        self.name = name
+        self.file_id = file_id
+        self.contenido = _ContenidoEnDisco(path, file_hash)
+
+    def getvalue(self) -> _ContenidoEnDisco:
+        return self.contenido
+
+
+ContenidoArchivo = (
+    bytes
+    | _ContenidoEnDisco
+    | tuple[tuple[str, bytes | _ContenidoEnDisco], ...]
+)
 
 
 #  Clase auxiliar

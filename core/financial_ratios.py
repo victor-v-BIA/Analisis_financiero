@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import os
 import re
 from pathlib import Path
 
@@ -143,15 +144,21 @@ def _normalizar_tabla_razones(tabla: pd.DataFrame) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner=False, max_entries=4, ttl=600)
-def _razones_cache(nombre: str, contenido: bytes, version: str) -> pd.DataFrame:
+def _razones_cache(nombre: str, contenido, version: str) -> pd.DataFrame:
     extension = nombre.lower().rsplit(".", 1)[-1] if "." in nombre else ""
+
+    def origen():
+        if isinstance(contenido, bytes):
+            return io.BytesIO(contenido)
+        return os.fspath(contenido)
+
     if extension == "csv":
         tabla = None
         errores = []
         for codificacion in ("utf-8-sig", "latin-1"):
             try:
                 tabla = pd.read_csv(
-                    io.BytesIO(contenido),
+                    origen(),
                     dtype=object,
                     sep=None,
                     engine="python",
@@ -165,7 +172,7 @@ def _razones_cache(nombre: str, contenido: bytes, version: str) -> pd.DataFrame:
             raise ValueError(f"No se pudo leer el CSV: {detalle}")
     elif extension in {"xlsx", "xls"}:
         try:
-            tabla = pd.read_excel(io.BytesIO(contenido), dtype=object)
+            tabla = pd.read_excel(origen(), dtype=object)
         except (ImportError, OSError, ValueError) as error:
             raise ValueError(f"No se pudo leer el archivo Excel: {error}") from error
     else:

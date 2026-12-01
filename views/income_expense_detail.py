@@ -26,6 +26,7 @@ from core.loader import (
     anios_5_archivos,
     cargar_catalogo_sat,
     descripciones_clase_sat,
+    materializar_archivos_subidos,
 )
 
 _TIPOS_ARCHIVO_CLASE_SAT = {
@@ -51,6 +52,22 @@ def _cargar_archivos_clase_sat() -> tuple[
         type=sorted(_TIPOS_ARCHIVO_CLASE_SAT | {"pdf"}),
         accept_multiple_files=True,
         key=f"clase_sat_archivos_uploader_{version}",)
+    claves_guardadas = (
+        "clase_sat_emitidos_productos_archivo_guardado",
+        "clase_sat_egresos_productos_archivo_guardado",
+        "clase_sat_egresos_encabezados_archivo_guardado",
+        "csf_pdf_archivo_guardado",
+    )
+    contenidos_guardados = [
+        st.session_state[clave][1]
+        for clave in claves_guardadas
+        if st.session_state.get(clave) is not None
+    ]
+    archivos_subidos = materializar_archivos_subidos(
+        archivos_subidos or [],
+        scope="income_expense_detail",
+        contenidos_conservados=contenidos_guardados,
+    )
 
     bases = {"emitidos": [], "egresos": [], "encabezados": []}
     constancias = []

@@ -4,6 +4,7 @@
 Contiene la vista completa del Dashboard de Riesgo y Viabilidad.
 '''
 from html import escape
+from time import perf_counter
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -79,6 +80,8 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
     )
     log_paso(f"Dashboard Ejecutivo | Años de análisis: {anios_5}")
 
+    inicio_ppd_ingresos = perf_counter()
+    log_paso("Dashboard Ejecutivo | Inicio de cálculo PPD ingresos")
     if a_fac_ing is not None and a_pago_ing is not None:
         if error_facturas_ing is not None:
             anual_ing, motivo_ing = None, error_facturas_ing
@@ -95,6 +98,15 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
             ) if archivo is None
         ]
         anual_ing, motivo_ing = None, "**Archivos faltantes:** " + ", ".join(faltantes_ing)
+    if isinstance(anual_ing, pd.DataFrame):
+        log_df("Dashboard Ejecutivo | PPD ingresos", anual_ing)
+    log_paso(
+        "Dashboard Ejecutivo | Fin de cálculo PPD ingresos "
+        f"| duración: {perf_counter() - inicio_ppd_ingresos:.2f} s"
+    )
+
+    inicio_ppd_egresos = perf_counter()
+    log_paso("Dashboard Ejecutivo | Inicio de cálculo PPD egresos")
     if a_fac_egr is not None and a_pago_egr is not None:
         anual_egr, motivo_egr = _anual_ppd_cache("proveedores", a_fac_egr, a_pago_egr, anios_5, CODIGO_VERSION)
     else:
@@ -105,11 +117,12 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
             ) if archivo is None
         ]
         anual_egr, motivo_egr = None, "**Archivos faltantes:** " + ", ".join(faltantes_egr)
-
-    if isinstance(anual_ing, pd.DataFrame):
-        log_df("Dashboard Ejecutivo | PPD ingresos", anual_ing)
     if isinstance(anual_egr, pd.DataFrame):
         log_df("Dashboard Ejecutivo | PPD egresos", anual_egr)
+    log_paso(
+        "Dashboard Ejecutivo | Fin de cálculo PPD egresos "
+        f"| duración: {perf_counter() - inicio_ppd_egresos:.2f} s"
+    )
 
     def _bloque_anual(columna, titulo, anual, motivo, nombre_serie, lado, ayuda):
         with columna:
