@@ -74,16 +74,58 @@ class CurrencyConversionTests(unittest.TestCase):
                     primero.contenido.file_hash, segundo.contenido.file_hash
                 )
                 self.assertTrue(primero.contenido.path.is_file())
+                primero.contenido.path.unlink()
+                tercero = materializar_archivos_subidos(
+                    [uploaded], scope="test"
+                )[0]
+                self.assertTrue(tercero.contenido.path.is_file())
+                self.assertEqual(
+                    tercero.contenido.file_hash, primero.contenido.file_hash
+                )
+                self.assertGreater(uploaded.read_calls, lecturas_iniciales)
                 resultado = leer_archivo(
-                    primero.name,
-                    primero.getvalue(),
+                    tercero.name,
+                    tercero.getvalue(),
                     columnas_objetivo={"UUID"},
                 )
                 self.assertEqual(resultado.columns.tolist(), ["UUID"])
                 self.assertEqual(resultado["UUID"].tolist(), ["A"])
 
                 materializar_archivos_subidos([], scope="test")
-                self.assertFalse(primero.contenido.path.exists())
+                self.assertFalse(tercero.contenido.path.exists())
+
+    def test_upload_scopes_do_not_delete_each_others_files(self):
+        class UploadedFile(BytesIO):
+            name = "sample.csv"
+            size = 25
+
+            def __init__(self, file_id):
+                super().__init__(b"UUID,Unused\nA,some-value\n")
+                self.file_id = file_id
+
+        session_state = {}
+        with TemporaryDirectory() as temp_dir:
+            with (
+                patch("core.loader.tempfile.gettempdir", return_value=temp_dir),
+                patch("core.loader.st.session_state", session_state),
+            ):
+                ingresos = materializar_archivos_subidos(
+                    [UploadedFile("upload-ingresos")], scope="main_ingresos"
+                )[0]
+                egresos = materializar_archivos_subidos(
+                    [UploadedFile("upload-egresos")], scope="main_egresos"
+                )[0]
+
+                materializar_archivos_subidos([], scope="main_nomina")
+                self.assertTrue(ingresos.contenido.path.is_file())
+                self.assertTrue(egresos.contenido.path.is_file())
+
+                materializar_archivos_subidos([], scope="main_ingresos")
+                self.assertFalse(ingresos.contenido.path.exists())
+                self.assertTrue(egresos.contenido.path.is_file())
+
+                materializar_archivos_subidos([], scope="main_egresos")
+                self.assertFalse(egresos.contenido.path.exists())
 
     def test_parquet_reader_passes_only_requested_columns_to_pandas(self):
         source = pd.DataFrame({

@@ -96,7 +96,14 @@ def _clasificar_nombre_archivo(nombre: str) -> str | None:
 def _reiniciar_diagnostico() -> None:
     from core.loader import materializar_archivos_subidos
 
-    materializar_archivos_subidos([], scope="main")
+    scopes = {
+        key[len("uploaded_meta_") :]
+        for key in st.session_state
+        if key.startswith("uploaded_meta_")
+    }
+    scopes.add("main")
+    for scope in scopes:
+        materializar_archivos_subidos([], scope=scope)
     st.cache_data.clear()
     for k in list(st.session_state.keys()):
         del st.session_state[k]
@@ -247,7 +254,7 @@ def main() -> None:
             from core.loader import materializar_archivos_subidos
 
             tipos_archivo = {
-                tipo: materializar_archivos_subidos(archivos)
+                tipo: materializar_archivos_subidos(archivos, scope=f"main_{tipo}")
                 for tipo, archivos in tipos_archivo.items()
             }
 
