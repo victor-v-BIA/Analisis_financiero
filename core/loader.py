@@ -19,7 +19,8 @@ import hashlib
 import numpy as np
 from pathlib import Path
 from zipfile import ZipFile
-from utils import (_ArchivoMem, _ArchivoSubidoEnDisco, _ContenidoEnDisco, _nb,
+from utils import (_ArchivoMem, _ArchivoSubidoEnDisco, _ContenidoEnDisco,
+                   ContenidoArchivo, _nb,
                    _norm, a_numero, a_fecha, buscar_columna)
 from debug_log import log_df, log_paso
 from config import (CODIGO_VERSION, COLS_FACTURAS,
@@ -147,8 +148,8 @@ def materializar_archivos_subidos(
 def _origen_archivo(contenido):
     if isinstance(contenido, _ContenidoEnDisco):
         return contenido.path
-    if isinstance(contenido, (str, Path)):
-        return contenido
+    if isinstance(contenido, (str, os.PathLike)):
+        return os.fspath(contenido)
     return io.BytesIO(contenido)
 
 
@@ -168,19 +169,19 @@ def _datos_archivo_cache(
 
 
 def _bytes_cacheables(archivo):
+    if hasattr(archivo, "descargar"):
+        archivo = archivo.descargar()
+    elif hasattr(archivo, "getvalue") and not isinstance(archivo, bytes):
+        archivo = archivo.getvalue()
     if isinstance(archivo, _ContenidoEnDisco):
         return archivo
-    if isinstance(archivo, (str, Path)):
-        ruta = Path(archivo)
+    if isinstance(archivo, (str, os.PathLike)):
+        ruta = Path(os.fspath(archivo))
         digest = hashlib.sha256()
         with ruta.open("rb") as origen:
             for chunk in iter(lambda: origen.read(1024 * 1024), b""):
                 digest.update(chunk)
         return _ContenidoEnDisco(ruta, digest.hexdigest())
-    if hasattr(archivo, "descargar"):
-        archivo = archivo.descargar()
-    elif hasattr(archivo, "getvalue") and not isinstance(archivo, bytes):
-        archivo = archivo.getvalue()
     if isinstance(archivo, (bytes, bytearray, memoryview)):
         return bytes(archivo)
     raise TypeError("El contenido del archivo debe ser bytes.")
@@ -210,7 +211,7 @@ def _normalizar_contenido_cache(
         huella.update(valor)
 
     agregar_texto(nombre)
-    if isinstance(contenido, (str, Path)):
+    if isinstance(contenido, (str, os.PathLike)):
         contenido = _bytes_cacheables(contenido)
         return _normalizar_contenido_cache(nombre, contenido)
 
@@ -266,10 +267,14 @@ def _preparar_archivos_cache(*archivos):
     return normalizados, firma.hexdigest()
 
 
-def cargar_base(uploaded_file) -> pd.DataFrame:
+def cargar_base(
+    uploaded_file, columnas_objetivo: set[str] | None = None
+) -> pd.DataFrame:
     """Lector universal que delega a la función con caché."""
     nombre, contenido = _datos_archivo_cache(uploaded_file)
-    return _cargar_base_cache(nombre, contenido, CODIGO_VERSION)
+    return _cargar_base_cache(
+        nombre, contenido, CODIGO_VERSION, columnas_objetivo
+    )
 
 
 
@@ -296,7 +301,11 @@ def leer_archivo(
                 bytes_data = cont
                 
             nombre_archivo = cont.name if hasattr(cont, 'name') else nombre
-            df_temp = leer_archivo(nombre_archivo, bytes_data)
+            df_temp = leer_archivo(
+                nombre_archivo,
+                bytes_data,
+                columnas_objetivo=columnas_objetivo,
+            )
             dfs.append(df_temp)
             
             # Liberamos RAM de esta fracción antes de descargar la siguiente
@@ -347,10 +356,7 @@ def leer_archivo(
         n_original = _norm(str(col_name))
         n_limpio = re.sub(r'[^a-z0-9]', '', n_original)
         if objetivos_columnas is not None:
-            return (
-                n_limpio in objetivos_columnas
-                or ("iva" in n_original and "reten" not in n_original)
-            )
+            return n_limpio in objetivos_columnas
         return (n_limpio in COLUMNAS_UTILES) or ("iva" in n_original and "reten" not in n_original)
 
     def leer_excel_filtrado(bytes_excel, engine: str) -> pd.DataFrame:
@@ -497,9 +503,10 @@ def validar_columnas(columnas, requeridas: dict[str, list[str]], etiqueta: str) 
                  f"cálculo: {faltantes}")
         st.stop()
 
-def leer_facturas(nombre: str, contenido: bytes) -> tuple[pd.DataFrame, list[str]]:
+def leer_facturas(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.DataFrame, list[str]]:
     """Facturas emitidas: activas, filtradas y normalizadas a MXN desde Total MXN TC."""
     avisos: list[str] = []
+    log_paso(f"Facturas emitidas | Inicio de lectura: {nombre}")
     columnas_lectura = {
         nombre
         for campo, variantes in COLS_FACTURAS.items()
@@ -514,6 +521,7 @@ def leer_facturas(nombre: str, contenido: bytes) -> tuple[pd.DataFrame, list[str
     base = leer_archivo(
         nombre, contenido, columnas_objetivo=columnas_lectura
     )
+    log_df(f"Facturas emitidas | Lectura inicial: {nombre}", base)
     columnas_nombre_receptor = (
         "Razon Social Receptor", "Nombre Receptor", "Razon Social Cliente", "Razon Social.1",
         "Razon Social",
@@ -529,7 +537,9 @@ def leer_facturas(nombre: str, contenido: bytes) -> tuple[pd.DataFrame, list[str
             valores = base[columna].fillna("").astype(str).str.strip()
             presentes = ~valores.str.casefold().isin({"", "nan", "none", "null", "<na>"})
             nombre_receptor = nombre_receptor.mask(nombre_receptor.eq("") & presentes, valores)
+            del valores, presentes
         base["_Nombre_Receptor_Archivo"] = nombre_receptor
+        del nombre_receptor
     if buscar_columna(base.columns, "RFC Emisor") is None:
         columnas_razon_social = [
             columna for columna in base.columns
@@ -544,6 +554,7 @@ def leer_facturas(nombre: str, contenido: bytes) -> tuple[pd.DataFrame, list[str
         ):
             base["Nombre Emisor"] = ""
     df = _resolver_columnas_facturas(base)
+    del base
     if "Total MXN TC" not in df.columns:
         raise KeyError("La base de CFDIs emitidos requiere la columna Total MXN TC para sumar los importes en MXN.")
     n0 = len(df)
@@ -554,6 +565,7 @@ def leer_facturas(nombre: str, contenido: bytes) -> tuple[pd.DataFrame, list[str
     es_factura = tipo_crudo.str.strip().str.upper() == "FACTURA"
     estatus = df["Estatus"].astype(str).str.strip().str.upper()
     df = df[estatus.isin(["ACTIVO", "VIGENTE"]) & (es_factura | es_ncr_crudo)].copy()
+    del tipo_crudo, es_ncr_crudo, es_factura, estatus
     
     # Asegurar booleanos estrictos
     df["Es_NCR"] = df["Tipo Documento"].astype(str).str.contains("NCR", case=False, na=False).astype(bool)
@@ -584,6 +596,7 @@ def leer_facturas(nombre: str, contenido: bytes) -> tuple[pd.DataFrame, list[str
         avisos.append(f"Facturas: {ilegibles.sum()} filas con fecha/total ilegible descartadas"
                       + (f" ({n_ncr_perdidas} de ellas eran NCR)." if n_ncr_perdidas else "."))
         df = df[~ilegibles]
+    del ilegibles
 
     otro_metodo = ~df["Es_NCR"] & ~df["Metodo_Pago"].isin(["PUE", "PPD"])
     if otro_metodo.any():
@@ -592,6 +605,7 @@ def leer_facturas(nombre: str, contenido: bytes) -> tuple[pd.DataFrame, list[str
                       f"({df.loc[otro_metodo, 'Metodo_Pago'].unique().tolist()})"
                       + (f", {n_ncr_perdidas} de ellas NCR." if n_ncr_perdidas else "."))
         df = df[~otro_metodo]
+    del otro_metodo
 
     dup = df["UUID"].duplicated()
     if dup.any():
@@ -599,6 +613,7 @@ def leer_facturas(nombre: str, contenido: bytes) -> tuple[pd.DataFrame, list[str
         avisos.append(f"Facturas: {dup.sum()} UUID duplicados eliminados"
                       + (f" ({n_ncr_perdidas} de ellos NCR)." if n_ncr_perdidas else "."))
         df = df[~dup]
+    del dup
     if df["Es_NCR"].any():
         avisos.append(f"Facturas: {int(df['Es_NCR'].sum())} Notas de Crédito (NCR) válidas para el análisis, "
                       f"por ${df.loc[df['Es_NCR'], 'Total'].abs().sum():,.2f} (magnitud absoluta).")
@@ -632,7 +647,7 @@ def leer_facturas(nombre: str, contenido: bytes) -> tuple[pd.DataFrame, list[str
     return df, avisos
 
 
-def leer_facturas_egresos(nombre: str, contenido: bytes) -> tuple[pd.DataFrame, list[str]]:
+def leer_facturas_egresos(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.DataFrame, list[str]]:
     """Facturación recibida: filtra comprobantes y normaliza Total/SubTotal a MXN."""
     avisos: list[str] = []
     columnas_lectura = {
@@ -766,7 +781,7 @@ def leer_facturas_egresos(nombre: str, contenido: bytes) -> tuple[pd.DataFrame, 
           .sort_values("Fecha", kind="stable").reset_index(drop=True))
     return df, avisos
 
-def leer_complementos(nombre: str, contenido: bytes) -> tuple[pd.DataFrame, list[str]]:
+def leer_complementos(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.DataFrame, list[str]]:
     """Complementos de pago: Fecha_Cobro (sin hora) y Cobro Efectivo = Saldo Inicial - Saldo Final."""
     avisos: list[str] = []
     etiqueta = f"Complementos de pago ({nombre})"
@@ -921,7 +936,7 @@ def _preparar_nomina(df_nomina: pd.DataFrame) -> pd.DataFrame | None:
     return out.astype({"Año": int, "Mes": int})
 
 
-def _hojas_crudas(nombre: str, contenido: bytes) -> list[pd.DataFrame]:
+def _hojas_crudas(nombre: str, contenido: ContenidoArchivo) -> list[pd.DataFrame]:
     """Tablas de un Excel, Parquet o CSV para inspeccionar bases económicas."""
     if nombre.lower().endswith((".parquet", ".pqt")):
         resultado = pd.read_parquet(_origen_archivo(contenido), engine="pyarrow")
@@ -1189,7 +1204,7 @@ def _cargar_bases_economicas(lado: str) -> dict:
 # ============================================
 
 @st.cache_data(show_spinner="Leyendo base...", max_entries=2, ttl=600)
-def _procesar_archivo_economico(nombre: str, contenido: bytes, version: str) -> dict:
+def _procesar_archivo_economico(nombre: str, contenido: ContenidoArchivo, version: str) -> dict:
     """Clasifica por contenido un archivo económico como ITAEE, INPP, INPC o TIIE.
     Devuelve {'tipo': str | None, 'series': {nombre de la serie: {año: valor}}}."""
     for df in _hojas_crudas(nombre, contenido):
@@ -1205,31 +1220,40 @@ def _procesar_archivo_economico(nombre: str, contenido: bytes, version: str) -> 
 
 @st.cache_data(show_spinner="Procesando facturas…", max_entries=2, ttl=600)
 def _facturas_cache_procesar(nombre: str, _contenido, version: str, huella_contenido: str):
-    return leer_facturas(nombre, _contenido)
+    log_paso(f"Inicio de procesamiento de facturas emitidas: {nombre}")
+    resultado = leer_facturas(nombre, _contenido)
+    log_df(
+        f"Cache de facturas | Archivo: {nombre} | ID: {huella_contenido[:12]}",
+        resultado[0],
+    )
+    return resultado
 
 
 def _facturas_cache(nombre: str, contenido, version: str):
     contenido_normalizado, huella = _normalizar_contenido_cache(nombre, contenido)
-    resultado = _facturas_cache_procesar(
+    return _facturas_cache_procesar(
         nombre, contenido_normalizado, version, huella
     )
-    log_df(f"Cache de facturas | ID: {huella[:12]}", resultado[0])
-    return resultado
 
 @st.cache_data(show_spinner="Procesando facturación recibida…", max_entries=2, ttl=600)
 def _facturas_egresos_cache_data(
     nombre: str, _contenido, version: str, huella_contenido: str
 ):
-    return leer_facturas_egresos(nombre, _contenido)
+    log_paso(f"Inicio de procesamiento de facturación recibida: {nombre}")
+    resultado = leer_facturas_egresos(nombre, _contenido)
+    log_df(
+        f"Cache de facturación recibida | Archivo: {nombre} "
+        f"| ID: {huella_contenido[:12]}",
+        resultado[0],
+    )
+    return resultado
 
 
 def _facturas_egresos_cache(nombre: str, contenido, version: str):
     contenido_normalizado, huella = _normalizar_contenido_cache(nombre, contenido)
-    resultado = _facturas_egresos_cache_data(
+    return _facturas_egresos_cache_data(
         nombre, contenido_normalizado, version, huella
     )
-    log_df(f"Cache de facturación recibida | ID: {huella[:12]}", resultado[0])
-    return resultado
 
 
 @st.cache_data(show_spinner="Procesando complementos de pago…", max_entries=2, ttl=600)
@@ -1252,7 +1276,75 @@ def _complementos_cache(nombre: str, contenido, version: str):
 def _columnas_archivo_cache(
     nombre: str, _contenido, version: str, huella_contenido: str
 ) -> list[str]:
-    return list(leer_archivo(nombre, _contenido).columns)
+    if isinstance(_contenido, (list, tuple)):
+        columnas = []
+        for parte in _contenido:
+            contenido_parte = (
+                parte.getvalue() if hasattr(parte, "getvalue") else parte
+            )
+            nombre_parte = getattr(parte, "name", nombre)
+            for columna in _leer_columnas_archivo(nombre_parte, contenido_parte):
+                if columna not in columnas:
+                    columnas.append(columna)
+        return columnas
+    return _leer_columnas_archivo(nombre, _contenido)
+
+
+def _leer_columnas_archivo(nombre: str, contenido) -> list[str]:
+    extension = Path(nombre).suffix.casefold()
+    if extension in {".parquet", ".pqt"}:
+        import pyarrow.parquet as pq
+
+        return list(pq.read_schema(_origen_archivo(contenido)).names)
+    if extension == ".xlsb":
+        with pd.ExcelFile(_origen_archivo(contenido), engine="pyxlsb") as libro:
+            return list(pd.read_excel(libro, nrows=0).columns)
+    if extension in {".xlsx", ".xls"}:
+        try:
+            with pd.ExcelFile(
+                _origen_archivo(contenido), engine="calamine"
+            ) as libro:
+                return list(pd.read_excel(libro, nrows=0).columns)
+        except ImportError as error_calamine:
+            if extension != ".xlsx":
+                raise ImportError(
+                    "No se pudo cargar python-calamine para leer archivos .xls."
+                ) from error_calamine
+            try:
+                with pd.ExcelFile(
+                    _origen_archivo(contenido), engine="openpyxl"
+                ) as libro:
+                    return list(pd.read_excel(libro, nrows=0).columns)
+            except TypeError as error_openpyxl:
+                if "showZeroes" not in str(error_openpyxl):
+                    raise
+                normalizado = io.BytesIO()
+                with (
+                    ZipFile(_origen_archivo(contenido)) as origen,
+                    ZipFile(normalizado, "w") as destino,
+                ):
+                    for elemento in origen.infolist():
+                        datos = origen.read(elemento.filename)
+                        if elemento.filename.endswith(".xml"):
+                            datos = datos.replace(b"showZeroes", b"showZeros")
+                        destino.writestr(elemento, datos)
+                normalizado.seek(0)
+                with pd.ExcelFile(normalizado, engine="openpyxl") as libro:
+                    return list(pd.read_excel(libro, nrows=0).columns)
+    for codificacion in ("utf-8-sig", "latin-1"):
+        try:
+            return list(
+                pd.read_csv(
+                    _origen_archivo(contenido),
+                    sep=None,
+                    engine="python",
+                    encoding=codificacion,
+                    nrows=0,
+                ).columns
+            )
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"No se pudieron leer los encabezados de «{nombre}».")
 
 
 def _columnas_archivo(nombre: str, contenido, version: str) -> list[str]:
@@ -1264,22 +1356,50 @@ def _columnas_archivo(nombre: str, contenido, version: str) -> list[str]:
 
 @st.cache_data(show_spinner="Procesando bases CFDI...", max_entries=5, ttl=600)
 def _cargar_base_cache_data(
-    nombre: str, _contenido, version: str, huella_contenido: str
+    nombre: str,
+    _contenido,
+    version: str,
+    huella_contenido: str,
+    columnas_objetivo: tuple[str, ...] | None,
 ) -> pd.DataFrame:
     log_paso(
-        f"Inicio de lectura y procesamiento de archivo | ID: {huella_contenido[:12]}"
+        f"Inicio de lectura y procesamiento de archivo: {nombre} "
+        f"| ID: {huella_contenido[:12]}"
+        + (
+            f" | Columnas: {', '.join(columnas_objetivo)}"
+            if columnas_objetivo is not None
+            else ""
+        )
     )
-    resultado = leer_archivo(nombre, _contenido)
-    log_paso(
-        f"Fin de lectura y procesamiento de archivo | ID: {huella_contenido[:12]}"
+    resultado = leer_archivo(
+        nombre,
+        _contenido,
+        columnas_objetivo=(
+            set(columnas_objetivo) if columnas_objetivo is not None else None
+        ),
+    )
+    log_df(
+        f"Fin de lectura y procesamiento de archivo: {nombre} "
+        f"| ID: {huella_contenido[:12]}",
+        resultado,
     )
     return resultado
 
 
-def _cargar_base_cache(nombre: str, contenido, version: str) -> pd.DataFrame:
+def _cargar_base_cache(
+    nombre: str,
+    contenido,
+    version: str,
+    columnas_objetivo: set[str] | None = None,
+) -> pd.DataFrame:
     contenido_normalizado, huella = _normalizar_contenido_cache(nombre, contenido)
+    columnas_cache = (
+        tuple(sorted(columnas_objetivo))
+        if columnas_objetivo is not None
+        else None
+    )
     return _cargar_base_cache_data(
-        nombre, contenido_normalizado, version, huella
+        nombre, contenido_normalizado, version, huella, columnas_cache
     )
 
 
@@ -1966,7 +2086,7 @@ VERSION_PARSEADOR_ACTIVIDADES_CSF = "2"
 
 
 @st.cache_data(show_spinner="Leyendo la Constancia de Situación Fiscal…", max_entries=1, ttl=600)
-def _constancia_cache(contenido: bytes, version: str) -> list[dict]:
+def _constancia_cache(contenido: ContenidoArchivo, version: str) -> list[dict]:
     """PDF de la Constancia de Situación Fiscal -> actividades económicas (`parsear_actividades_csf`). ImportError si falta `pypdf`."""
     from pypdf import PdfReader
     return parsear_actividades_csf(
@@ -2932,7 +3052,7 @@ def _partes_archivo_clase_sat(nombre: str, contenido) -> list[tuple[str, object]
     return [(nombre, _bytes_cacheables(contenido))]
 
 
-def _columnas_archivo_clase_sat(nombre: str, contenido: bytes) -> list[str]:
+def _columnas_archivo_clase_sat(nombre: str, contenido: ContenidoArchivo) -> list[str]:
     extension = Path(nombre).suffix.casefold()
     if extension in {".parquet", ".pqt"}:
         import pyarrow.parquet as pq

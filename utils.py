@@ -1,11 +1,13 @@
 '''
 Funciones de propósito general para formateo, normalización de textos, conversión de tipos de datos (números, fechas) y manejo de archivos en memoria.
 '''
-import unicodedata
-import pandas as pd
+import os
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+
+import pandas as pd
 from config import (_PARENTESIS,_GRUPO_FINANCIERO_FINAL,
                       _SUFIJOS_CORPORATIVOS,_CONECTORES_MINUSCULA,
                       COL_FECHA_REP,MESES_ES)
@@ -35,13 +37,14 @@ class _ArchivoSubidoEnDisco:
 ContenidoArchivo = (
     bytes
     | _ContenidoEnDisco
-    | tuple[tuple[str, bytes | _ContenidoEnDisco], ...]
+    | os.PathLike[str]
+    | tuple[tuple[str, bytes | _ContenidoEnDisco | os.PathLike[str]], ...]
 )
 
 
 #  Clase auxiliar
 class _ArchivoMem:
-    """Archivo en memoria compatible con lectores y caché, con bytes o partes agrupadas."""
+    """Archivo compatible con lectores y caché, con bytes o referencias a disco."""
 
     def __init__(self, nombre: str, contenido: ContenidoArchivo):
         self.name, self._contenido = nombre, contenido

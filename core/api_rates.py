@@ -7,7 +7,7 @@ import requests
 import streamlit as st
 
 from config import DIAS_MAX_FFILL_FIX, SERIES_FIX
-from utils import a_fecha, a_numero, _norm
+from utils import _ContenidoEnDisco, a_fecha, a_numero, _norm
 
 _BANXICO_URL = "https://www.banxico.org.mx/SieAPIRest/service/v1/series"
 _FRANKFURTER_URL = "https://api.frankfurter.app"
@@ -165,7 +165,9 @@ def _consultar_yfinance(moneda: str, fecha_inicio: str, fecha_fin: str) -> pd.Se
     return _serie_numerica(fechas, precios)
 
 
-def _archivos_fix(archivo) -> tuple[tuple[str, bytes], ...]:
+def _archivos_fix(
+    archivo,
+) -> tuple[tuple[str, bytes | _ContenidoEnDisco | os.PathLike[str]], ...]:
     if archivo is None:
         return ()
     contenido = archivo.getvalue() if hasattr(archivo, "getvalue") else archivo
@@ -179,8 +181,8 @@ def _archivos_fix(archivo) -> tuple[tuple[str, bytes], ...]:
             bytes_archivo = parte.getvalue()
         else:
             bytes_archivo = parte
-        if not isinstance(bytes_archivo, bytes) and not (
-            hasattr(bytes_archivo, "path") and hasattr(bytes_archivo, "file_hash")
+        if not isinstance(
+            bytes_archivo, (bytes, _ContenidoEnDisco, os.PathLike)
         ):
             raise TypeError("El archivo FIX debe contener datos binarios.")
         archivos.append((nombre, bytes_archivo))

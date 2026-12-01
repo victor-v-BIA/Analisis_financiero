@@ -9,6 +9,7 @@ import pandas as pd
 from core.finance_logic import (
     anual_ppd_clientes,
     facturas_a_mxn,
+    excluir_cfdis_divisas,
     excluir_cfdis_divisas_emitidos,
 )
 from core.loader import (
@@ -18,11 +19,14 @@ from core.loader import (
     _leer_archivo_clase_sat,
     _resumir_productos_sat,
     _anual_ppd_cache,
+    _bytes_cacheables,
+    _columnas_archivo,
     _concentracion_cache,
     _clasificar_base_clase_sat,
     _factor_mxn_productos,
     _resumen_sf_cache,
     anios_5_archivos,
+    cargar_base,
     emitidos_productos_sat,
     egresos_productos_sat,
     leer_archivo,
@@ -30,7 +34,7 @@ from core.loader import (
     leer_facturas_egresos,
     materializar_archivos_subidos,
 )
-from utils import _ArchivoMem
+from utils import _ArchivoMem, _ContenidoEnDisco
 
 
 class CurrencyConversionTests(unittest.TestCase):
@@ -93,6 +97,98 @@ class CurrencyConversionTests(unittest.TestCase):
 
                 materializar_archivos_subidos([], scope="test")
                 self.assertFalse(tercero.contenido.path.exists())
+
+    def test_materialized_upload_is_accepted_by_cache_content_normalizer(self):
+        class UploadedFile(BytesIO):
+            name = "sample.csv"
+            file_id = "materialized-cacheable"
+            size = 25
+
+        uploaded = UploadedFile(b"UUID,Unused\nA,some-value\n")
+        with TemporaryDirectory() as temp_dir:
+            with (
+                patch("core.loader.tempfile.gettempdir", return_value=temp_dir),
+                patch("core.loader.st.session_state", {}),
+            ):
+                materialized = materializar_archivos_subidos(
+                    [uploaded], scope="cacheable-test"
+                )[0]
+                cacheable = _bytes_cacheables(materialized)
+                self.assertIsInstance(cacheable, _ContenidoEnDisco)
+                self.assertEqual(
+                    cacheable.path.read_bytes(), b"UUID,Unused\nA,some-value\n"
+                )
+
+    def test_cargar_base_parquet_reads_only_requested_columns(self):
+        source = pd.DataFrame({
+            "Clave": ["84121600"],
+            "RFC Emisor": ["AAA010101AAA"],
+            "Fecha": ["2025-01-01"],
+            "Importe": [100],
+            "Unused": ["not loaded"],
+        })
+        parquet = self._parquet_bytes(source)
+        archivo = _ArchivoMem("egresos-productos.parquet", parquet)
+        with patch(
+            "core.loader.pd.read_parquet", wraps=pd.read_parquet
+        ) as read_parquet:
+            resultado = cargar_base(
+                archivo,
+                columnas_objetivo={"Clave", "RFC Emisor", "Fecha", "Importe"},
+            )
+
+        self.assertEqual(
+            set(resultado.columns),
+            {"Clave", "RFC Emisor", "Fecha", "Importe"},
+        )
+        self.assertEqual(
+            set(read_parquet.call_args.kwargs["columns"]),
+            {"Clave", "RFC Emisor", "Fecha", "Importe"},
+        )
+
+    def test_columnas_archivo_parquet_reads_schema_without_loading_rows(self):
+        source = pd.DataFrame({
+            "UUID": ["A"],
+            "Fecha y Hora": ["2025-01-01"],
+            "Unused": ["not loaded"],
+        })
+        parquet = self._parquet_bytes(source)
+        with patch(
+            "core.loader.pd.read_parquet",
+            side_effect=AssertionError("No debe cargar filas para leer encabezados."),
+        ):
+            columnas = _columnas_archivo(
+                "facturas.parquet", parquet, "test-version"
+            )
+
+        self.assertEqual(columnas, ["UUID", "Fecha y Hora", "Unused"])
+
+    def test_excluir_cfdis_divisas_does_not_mutate_input_dataframes(self):
+        facturas = pd.DataFrame({
+            "UUID": ["MATCH", "KEEP"],
+            "RFC_Emisor": ["AAA010101AAA", "BBB010101BBB"],
+            "Fecha": pd.to_datetime(["2025-01-01", "2025-01-02"]),
+            "Total": [100.0, 200.0],
+            "Es_NCR": [False, False],
+        })
+        productos = pd.DataFrame({
+            "Clave": ["84121600"],
+            "RFC Emisor": ["AAA010101AAA"],
+            "Fecha": ["2025-01-01"],
+            "Importe": [100.0],
+        })
+        facturas_originales = facturas.copy(deep=True)
+        productos_originales = productos.copy(deep=True)
+
+        resultado, uuids, estadisticas = excluir_cfdis_divisas(
+            facturas, productos
+        )
+
+        self.assertEqual(resultado["UUID"].tolist(), ["KEEP"])
+        self.assertEqual(uuids, {"MATCH"})
+        self.assertEqual(estadisticas["coincidencias"], 1)
+        pd.testing.assert_frame_equal(facturas, facturas_originales)
+        pd.testing.assert_frame_equal(productos, productos_originales)
 
     def test_upload_scopes_do_not_delete_each_others_files(self):
         class UploadedFile(BytesIO):

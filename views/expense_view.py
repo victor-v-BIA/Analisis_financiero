@@ -12,7 +12,7 @@ from components.pdf_generator import generate_modular_pdf
 from utils import dinero
 from views.income_view import _vista_economica
 
-from core.loader import (anios_5_archivos,_columnas_archivo,validar_columnas,
+from core.loader import (_columnas_archivo,validar_columnas,obtener_anios_analisis,
                          _facturas_egresos_cache,excluir_años_incompletos,
                          cargar_base, buscar_columna,preparar_complementos_egresos,_preparar_nomina)
 
@@ -44,9 +44,6 @@ def modulo_egresos(file_egresos_facturas, file_egresos_pago, file_nomina, anios_
         st.info("Para iniciar el análisis de Egresos, arrastra tu base de Facturación Recibida en la zona "
                 "de carga.")
         st.stop()
-    if anios_5 is None:   # ventana móvil de 5 años (main() la deduce de Emitidos y Recibidos)
-        anios_5 = anios_5_archivos(None, file_egresos_facturas)
-
     # -- Facturas Recibidas: regla de oro, sin alterar (Estatus Vigente/Activo, Tipo Factura, sin NCR) --
     columnas_facturas = _columnas_archivo(file_egresos_facturas.name,
                                           file_egresos_facturas.getvalue(),CODIGO_VERSION)
@@ -54,17 +51,24 @@ def modulo_egresos(file_egresos_facturas, file_egresos_pago, file_nomina, anios_
     try:
         facturas, _ = _facturas_egresos_cache(file_egresos_facturas.name,
                                               file_egresos_facturas.getvalue(),CODIGO_VERSION)
+        if anios_5 is None:
+            anios_5 = obtener_anios_analisis(None, facturas)
         facturas, _ = excluir_años_incompletos(facturas, "Fecha", "Facturación recibida", anios_5)
         facturas, n_sin_tc = facturas_a_mxn(facturas)       # importes en moneda extranjera -> MXN antes de agregarlos
     except KeyError as e:
         st.error(f"'{file_egresos_facturas.name}' no tiene el formato esperado de facturación recibida. "
                  f"{e.args[0]}")
         st.stop()
-    facturas_sin_filtro_divisas = facturas.copy()
+    anios_facturas_sin_filtro_divisas = set(
+        facturas["Fecha"].dt.year.dropna().astype(int).unique()
+    )
     uuids_divisas = set()
     if file_egresos_productos is not None:
         try:
-            productos = cargar_base(file_egresos_productos)
+            productos = cargar_base(
+                file_egresos_productos,
+                columnas_objetivo={"Clave", "RFC Emisor", "Fecha", "Importe"},
+            )
             facturas, uuids_divisas, estadisticas_divisas = excluir_cfdis_divisas(facturas, productos)
         except (KeyError, ValueError) as e:
             st.error(f"'{file_egresos_productos.name}' no tiene la estructura esperada para detectar compras "
@@ -97,10 +101,11 @@ def modulo_egresos(file_egresos_facturas, file_egresos_pago, file_nomina, anios_
             "Análisis parcial: falta la base de PAGOS (Flujo). Se mostrarán los importes PUE identificados y, "
             "si se carga nómina con Fecha Pago, esa nómina. No se conocen los pagos PPD."
         )
-    fac_sin_filtro_divisas = facturas_sin_filtro_divisas[
-        facturas_sin_filtro_divisas["Fecha"].dt.year.isin(ejercicios)]
+    hay_facturas_sin_filtro_divisas = any(
+        anio in anios_facturas_sin_filtro_divisas for anio in ejercicios
+    )
     fac = facturas[facturas["Fecha"].dt.year.isin(ejercicios)]
-    if fac.empty and fac_sin_filtro_divisas.empty:
+    if fac.empty and not hay_facturas_sin_filtro_divisas:
         st.warning("No hay facturas recibidas para los ejercicios seleccionados.")
         st.stop()
     if fac.empty and uuids_divisas:

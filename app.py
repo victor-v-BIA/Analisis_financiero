@@ -47,6 +47,33 @@ class ArchivoGrupoSeguro:
         return self.archivos
 
 
+def _agregar_huella_contenido(huella, contenido) -> None:
+    if hasattr(contenido, "file_hash"):
+        huella.update(b"path")
+        huella.update(contenido.file_hash.encode("ascii"))
+    elif isinstance(contenido, (bytes, bytearray, memoryview)):
+        huella.update(b"bytes")
+        huella.update(hashlib.sha256(contenido).digest())
+    elif isinstance(contenido, os.PathLike):
+        huella.update(b"path")
+        with open(os.fspath(contenido), "rb") as archivo:
+            for bloque in iter(lambda: archivo.read(1024 * 1024), b""):
+                huella.update(bloque)
+    elif hasattr(contenido, "contenido"):
+        _agregar_huella_contenido(huella, contenido.contenido)
+    elif hasattr(contenido, "getvalue"):
+        _agregar_huella_contenido(huella, contenido.getvalue())
+    elif isinstance(contenido, (tuple, list)):
+        huella.update(b"group")
+        for parte in contenido:
+            if isinstance(parte, tuple) and len(parte) == 2:
+                nombre, contenido_parte = parte
+                huella.update(str(nombre).encode("utf-8"))
+                _agregar_huella_contenido(huella, contenido_parte)
+            else:
+                _agregar_huella_contenido(huella, parte)
+
+
 def _huella_archivos_validacion(tipos_archivo: dict) -> str:
     huella = hashlib.sha256()
     for tipo, archivos in sorted(tipos_archivo.items()):
@@ -56,12 +83,7 @@ def _huella_archivos_validacion(tipos_archivo: dict) -> str:
             if hasattr(archivo, "id"):
                 huella.update(str(archivo.id).encode("utf-8"))
                 continue
-            if hasattr(archivo, "contenido"):
-                huella.update(archivo.contenido.file_hash.encode("ascii"))
-                continue
-            contenido = archivo.getvalue() if hasattr(archivo, "getvalue") else archivo
-            if isinstance(contenido, bytes):
-                huella.update(hashlib.sha256(contenido).digest())
+            _agregar_huella_contenido(huella, archivo)
     return huella.hexdigest()
 
 

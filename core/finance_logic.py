@@ -184,7 +184,7 @@ def excluir_cfdis_divisas(facturas: pd.DataFrame, productos: pd.DataFrame) -> tu
              .str.replace(r"\.0$", "", regex=True))
     
     # Clave que hace refrencia al cambio de divisas y servicios
-    filas = productos.loc[clave.str.startswith("841216", na=False)].copy()
+    filas = productos.loc[clave.str.startswith("841216", na=False)]
     estadisticas = {"conceptos": len(filas), "coincidencias": 0, "sin_coincidencia": 0, "ambiguos": 0}
     if filas.empty:
         return facturas.copy(), set(), estadisticas
@@ -199,7 +199,7 @@ def excluir_cfdis_divisas(facturas: pd.DataFrame, productos: pd.DataFrame) -> tu
     ]
     estadisticas["sin_coincidencia"] += len(filas) - len(conceptos)
 
-    facturas_validas = facturas.loc[~facturas["Es_NCR"]].copy()
+    facturas_validas = facturas.loc[~facturas["Es_NCR"]]
     candidatos = pd.DataFrame({
         "_RFC": facturas_validas["RFC_Emisor"].fillna("").astype(str).str.strip().str.upper(),
         "_Fecha": facturas_validas["Fecha"],

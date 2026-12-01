@@ -17,7 +17,7 @@ from components.charts import (_grafica_ingresos_gastos,
                                _html_resumen_metodo_cobro, _fig_bump_anual, render_grafica,
                                _fig_poder_adquisitivo)
 
-from core.loader import (anios_5_archivos, _facturas_cache, excluir_años_incompletos,
+from core.loader import (obtener_anios_analisis, _facturas_cache, excluir_años_incompletos,
                          _complementos_cache, _facturas_egresos_cache, cargar_base,
                          preparar_complementos_egresos, _facturacion_anual_cache, _cargar_bases_economicas)
 
@@ -219,9 +219,6 @@ def modulo_ingresos(file_ingresos_facturas, file_ingresos_pago, anios_5=None,
     if file_ingresos_facturas is None:
         st.info("Falta el archivo de Facturación Emitida")
         st.stop()
-    if anios_5 is None:
-        anios_5 = anios_5_archivos(file_ingresos_facturas, None)
-
     errores: list[str] = []
     facturas = None
     avisos_f: list[str] = []
@@ -229,6 +226,8 @@ def modulo_ingresos(file_ingresos_facturas, file_ingresos_pago, anios_5=None,
     try:
         facturas, avisos_f = _facturas_cache(file_ingresos_facturas.name, file_ingresos_facturas.getvalue(),
                                              CODIGO_VERSION)
+        if anios_5 is None:
+            anios_5 = obtener_anios_analisis(facturas, None)
         facturas, av_años = excluir_años_incompletos(facturas, "Fecha", "Facturas", anios_5)
         avisos_f = avisos_f + av_años
     except KeyError as e:
