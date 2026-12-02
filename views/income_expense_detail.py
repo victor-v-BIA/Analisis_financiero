@@ -15,8 +15,8 @@ from components.charts import (
     html_barra_distribucion_100,
 )
 
-from config import CODIGO_VERSION, NOTA_METODOLOGICA_CLASE_SAT, TOP_FILAS_CLASE_SAT
-from debug_log import log_df
+from config import CODIGO_VERSION, TOP_FILAS_CLASE_SAT
+from debug_log import log_df, log_paso
 from core.loader import (
     _actividades_constancia_sat,
     _clasificar_base_clase_sat,
@@ -24,6 +24,7 @@ from core.loader import (
     _egresos_productos_cache,
     _emitidos_productos_cache,
     anios_5_archivos,
+    archivos_subidos_persistidos,
     cargar_catalogo_sat,
     descripciones_clase_sat,
     materializar_archivos_subidos,
@@ -45,34 +46,47 @@ def _cargar_archivos_clase_sat() -> tuple[
     _ArchivoMem | None, _ArchivoMem | None, _ArchivoMem | None, _ArchivoMem | None]:
     version_key = "clase_sat_archivos_uploader_version"
     version = int(st.session_state.get(version_key, 0))
-    archivos_subidos = st.file_uploader(
+    archivos_nuevos = st.file_uploader(
         "Sube aquí las bases que falten. Los archivos cargados en este módulo tienen "
         "prioridad; si falta una base, se reutiliza la correspondiente de la barra "
         "lateral. También puedes cargar la Constancia de Situación Fiscal (PDF).",
         type=sorted(_TIPOS_ARCHIVO_CLASE_SAT | {"pdf"}),
         accept_multiple_files=True,
         key=f"clase_sat_archivos_uploader_{version}",)
-    claves_guardadas = (
-        "clase_sat_emitidos_productos_archivo_guardado",
-        "clase_sat_egresos_productos_archivo_guardado",
-        "clase_sat_egresos_encabezados_archivo_guardado",
-        "csf_pdf_archivo_guardado",
+    scope = "income_expense_detail"
+    archivos_guardados = st.session_state.get(
+        "clase_sat_archivos_persistidos",
+        archivos_subidos_persistidos(scope),
     )
-    contenidos_guardados = [
-        st.session_state[clave][1]
-        for clave in claves_guardadas
-        if st.session_state.get(clave) is not None
+    if archivos_nuevos:
+        archivos_nuevos_persistidos = materializar_archivos_subidos(
+            archivos_nuevos,
+            scope=scope,
+            contenidos_conservados=[
+                archivo.getvalue() for archivo in archivos_guardados
+            ],
+        )
+        por_id = {archivo.file_id: archivo for archivo in archivos_guardados}
+        por_id.update(
+            {archivo.file_id: archivo for archivo in archivos_nuevos_persistidos}
+        )
+        st.session_state["clase_sat_archivos_persistidos"] = list(por_id.values())
+        st.session_state[version_key] = version + 1
+        log_paso(
+            "Archivos del módulo persistidos en /tmp; se rota la key "
+            "para liberar el buffer del uploader"
+        )
+        st.rerun()
+
+    archivos_guardados = [
+        archivo for archivo in archivos_guardados if archivo.contenido.path.is_file()
     ]
-    archivos_subidos = materializar_archivos_subidos(
-        archivos_subidos or [],
-        scope="income_expense_detail",
-        contenidos_conservados=contenidos_guardados,
-    )
+    st.session_state["clase_sat_archivos_persistidos"] = archivos_guardados
 
     bases = {"emitidos": [], "egresos": [], "encabezados": []}
     constancias = []
     no_reconocidos = []
-    for archivo in archivos_subidos or []:
+    for archivo in archivos_guardados:
         extension = archivo.name.rsplit(".", 1)[-1].casefold()
         if extension == "pdf":
             constancias.append(archivo)
@@ -116,6 +130,41 @@ def _cargar_archivos_clase_sat() -> tuple[
                 constancias[0].name, constancias[0].getvalue()
             )
 
+    for archivo in archivos_guardados:
+        columna_archivo, columna_quitar = st.columns([5, 1])
+        columna_archivo.caption(
+            f"{archivo.name} · {archivo.contenido.path.stat().st_size:,} bytes"
+        )
+        if columna_quitar.button(
+            "Quitar",
+            key=f"clase_sat_quitar_{archivo.file_id}",
+        ):
+            restantes = [
+                otro for otro in archivos_guardados
+                if otro.file_id != archivo.file_id
+            ]
+            materializar_archivos_subidos(
+                [],
+                scope=scope,
+                contenidos_conservados=[
+                    otro.getvalue() for otro in restantes
+                ],
+            )
+            st.session_state["clase_sat_archivos_persistidos"] = restantes
+            for state_key in (
+                "clase_sat_emitidos_productos_archivo_guardado",
+                "clase_sat_egresos_productos_archivo_guardado",
+                "clase_sat_egresos_encabezados_archivo_guardado",
+                "csf_pdf_archivo_guardado",
+            ):
+                guardado = st.session_state.get(state_key)
+                if (
+                    guardado is not None
+                    and getattr(guardado[1], "path", None) == archivo.contenido.path
+                ):
+                    st.session_state.pop(state_key, None)
+            st.rerun()
+
     emitidos_guardados = st.session_state.get(
         "clase_sat_emitidos_productos_archivo_guardado"
     )
@@ -146,14 +195,7 @@ def _cargar_archivos_clase_sat() -> tuple[
     ):
         if archivo_guardado is None:
             continue
-        columna_archivo, columna_quitar = st.columns([5, 1])
-        columna_archivo.caption(f"{nombre} guardada: {archivo_guardado[0]}")
-        if columna_quitar.button(
-            "Quitar", key=f"clase_sat_{state_key}_quitar"
-        ):
-            st.session_state.pop(state_key, None)
-            st.session_state[version_key] = version + 1
-            st.rerun()
+        st.caption(f"{nombre} guardada: {archivo_guardado[0]}")
 
     emitidos = (
         _ArchivoMem(*emitidos_guardados) if emitidos_guardados is not None else None

@@ -127,12 +127,21 @@ def _reiniciar_diagnostico() -> None:
     for scope in scopes:
         materializar_archivos_subidos([], scope=scope)
     st.cache_data.clear()
+    versiones_uploader = {
+        key: int(st.session_state.get(key, 0)) + 1
+        for key in st.session_state
+        if key.endswith("_uploader_version")
+    }
+    versiones_uploader["main_uploader_version"] = (
+        int(st.session_state.get("main_uploader_version", 0)) + 1
+    )
     for k in list(st.session_state.keys()):
         del st.session_state[k]
+    st.session_state.update(versiones_uploader)
     st.rerun()
     
 def main() -> None:
-    st.set_page_config(page_title="Facturación Emitida e Ingresos Corporativos", page_icon=":material/bar_chart:", layout="wide")
+    st.set_page_config(page_title="Facturación Emitida e Ingresos Corporativos", page_icon=":material/leaderboard:", layout="wide")
     st.markdown(CSS_TARJETAS_KPI, unsafe_allow_html=True)
 
     # INICIALIZACIÓN DE ESTADOS
@@ -254,10 +263,30 @@ def main() -> None:
                 archivos_listos = True
 
         else:
-            archivos_subidos = st.file_uploader("Sube tus reportes aquí (Excel/CSV/XLSB/Parquet)",
-                                                type=['csv', 'xlsx', 'xls', 'xlsb', 'parquet', 'pqt'],
-                                                accept_multiple_files=True)
+            from core.loader import (
+                archivos_subidos_persistidos,
+                materializar_archivos_subidos,
+            )
+
+            version_key = "main_uploader_version"
+            version = int(st.session_state.get(version_key, 0))
+            archivos_subidos = st.file_uploader(
+                "Sube tus reportes aquí (Excel/CSV/XLSB/Parquet)",
+                type=["csv", "xlsx", "xls", "xlsb", "parquet", "pqt"],
+                accept_multiple_files=True,
+                key=f"main_uploader_{version}",
+            )
+            scopes_por_tipo = {
+                tipo: f"main_{tipo}" for tipo in tipos_archivo
+            }
+            referencias_existentes = [
+                archivo.getvalue()
+                for scope in scopes_por_tipo.values()
+                for archivo in archivos_subidos_persistidos(scope)
+            ]
+
             if archivos_subidos:
+                archivos_por_tipo = {tipo: [] for tipo in tipos_archivo}
                 for f in archivos_subidos:
                     nombre = f.name.lower()
                     if "timbrad" in nombre and "emitid" not in nombre:
@@ -268,17 +297,64 @@ def main() -> None:
                     if tipo is None:
                         no_clasificados.append(f.name)
                         continue
-                        
-                    tipos_archivo[tipo].append(f)
-                archivos_listos = True
+                    archivos_por_tipo[tipo].append(f)
+
+                for tipo, scope in scopes_por_tipo.items():
+                    if archivos_por_tipo[tipo]:
+                        materializar_archivos_subidos(
+                            archivos_por_tipo[tipo],
+                            scope=scope,
+                            contenidos_conservados=referencias_existentes,
+                        )
+                st.session_state["archivos_timbrado_omitidos"] = timbrado_omitido
+                st.session_state["archivos_no_clasificados"] = no_clasificados
                 st.session_state['paso_completado'] = True
+                st.session_state[version_key] = version + 1
+                log_paso(
+                    "Uploads persistidos en /tmp; se rota la key para liberar "
+                    "el buffer del uploader"
+                )
+                st.rerun()
 
-            from core.loader import materializar_archivos_subidos
+            for tipo, scope in scopes_por_tipo.items():
+                tipos_archivo[tipo] = archivos_subidos_persistidos(scope)
 
-            tipos_archivo = {
-                tipo: materializar_archivos_subidos(archivos, scope=f"main_{tipo}")
-                for tipo, archivos in tipos_archivo.items()
-            }
+            referencias_cargadas = [
+                (scope, archivo)
+                for tipo, scope in scopes_por_tipo.items()
+                for archivo in tipos_archivo[tipo]
+            ]
+            if referencias_cargadas:
+                st.caption("Archivos guardados en esta sesión:")
+                for scope, archivo in referencias_cargadas:
+                    col_archivo, col_quitar = st.columns([5, 1])
+                    try:
+                        tamano = archivo.contenido.path.stat().st_size
+                    except FileNotFoundError:
+                        tamano = 0
+                    col_archivo.caption(f"{archivo.name} · {tamano:,} bytes")
+                    if col_quitar.button(
+                        "Quitar",
+                        key=f"quitar_{scope}_{archivo.file_id}",
+                    ):
+                        conservar = [
+                            otro.getvalue()
+                            for otro_scope, otro in referencias_cargadas
+                            if otro_scope == scope
+                            and otro.file_id != archivo.file_id
+                        ]
+                        materializar_archivos_subidos(
+                            [], scope=scope, contenidos_conservados=conservar
+                        )
+                        st.rerun()
+                archivos_listos = True
+
+            timbrado_omitido = st.session_state.get(
+                "archivos_timbrado_omitidos", timbrado_omitido
+            )
+            no_clasificados = st.session_state.get(
+                "archivos_no_clasificados", no_clasificados
+            )
 
         if st.button("Limpiar Diagnóstico y Reiniciar"):
             _reiniciar_diagnostico()

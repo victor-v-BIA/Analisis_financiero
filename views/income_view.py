@@ -21,7 +21,15 @@ from components.charts import (_grafica_ingresos_gastos,
 from core.loader import (obtener_anios_analisis, _facturas_cache, excluir_años_incompletos,
                          _complementos_cache, _facturas_egresos_cache, cargar_base,
                          preparar_complementos_egresos, _facturacion_anual_cache, _cargar_bases_economicas,
-                         _columnas_archivo, _liberar_memoria_arrow, leer_archivo)
+                         _columnas_archivo, _liberar_memoria_arrow, leer_archivo,
+                         _partes_archivo_clase_sat, _preparar_archivos_cache)
+from core.duckdb_engine import (
+    column_expression,
+    duckdb_session,
+    parquet_paths,
+    parquet_scan_sql,
+    parquet_schema,
+)
 
 from config import (CODIGO_VERSION, REP_VACIO, VISTAS_MODULO, NOMBRE_FECHA,
                     AYUDA_TOTAL, CSS_VISTA_ECONOMICA, ETIQUETA_SELECTOR_SERIE,
@@ -33,6 +41,62 @@ from core.finance_logic import (resumen_mensual, ncr_por_año, complementos_vige
                                 _anio_base, _rebase, _desglose_cobros,_resumen_metodo_cobro_global,
                                 _resumen_metodo_cobro, facturas_a_mxn,_nomina_ingresos_mensual_mxn)
 from debug_log import log_df, log_paso
+
+
+@st.cache_data(show_spinner=False, max_entries=4, ttl=600)
+def _uuids_divisas_emitidos_parquet_cache(
+    _nombre: str, _contenido, file_hash: str
+) -> tuple[list[str], int, int]:
+    partes = _partes_archivo_clase_sat(_nombre, _contenido)
+    rutas = parquet_paths(partes)
+    if rutas is None:
+        raise ValueError("La consulta DuckDB requiere archivos Parquet existentes.")
+
+    with duckdb_session() as conexion:
+        columnas = parquet_schema(conexion, rutas)
+        expresion_clave = column_expression(columnas, ("Clave SAT", "Clave"))
+        expresion_uuid = column_expression(columnas, ("UUID CFDI Emitido",))
+        if expresion_clave == "NULL" or expresion_uuid == "NULL":
+            raise ValueError(
+                "Faltan columnas requeridas en el archivo de productos emitidos: "
+                "Clave SAT o Clave, UUID CFDI Emitido."
+            )
+        consulta = f"""
+            WITH productos AS (
+                SELECT
+                    regexp_replace(
+                        trim(coalesce({expresion_clave}, '')), '\\.0$', ''
+                    ) AS clave,
+                    upper(trim(coalesce({expresion_uuid}, ''))) AS uuid
+                FROM {parquet_scan_sql()}
+            )
+            SELECT
+                count(*) FILTER (WHERE starts_with(clave, '841216')),
+                count(*) FILTER (
+                    WHERE starts_with(clave, '841216')
+                        AND uuid IN ('', 'NAN', 'NONE', '<NA>')
+                )
+            FROM productos
+        """
+        partidas, sin_uuid = conexion.execute(consulta, [rutas]).fetchone()
+        uuids = conexion.execute(
+            f"""
+                WITH productos AS (
+                    SELECT
+                        regexp_replace(
+                            trim(coalesce({expresion_clave}, '')), '\\.0$', ''
+                        ) AS clave,
+                        upper(trim(coalesce({expresion_uuid}, ''))) AS uuid
+                    FROM {parquet_scan_sql()}
+                )
+                SELECT DISTINCT uuid
+                FROM productos
+                WHERE starts_with(clave, '841216')
+                    AND uuid NOT IN ('', 'NAN', 'NONE', '<NA>')
+            """,
+            [rutas],
+        ).fetchall()
+    return [fila[0] for fila in uuids], int(partidas), int(sin_uuid)
 
 
 def _excluir_divisas_productos_emitidos(
@@ -51,8 +115,20 @@ def _excluir_divisas_productos_emitidos(
     uuids_divisas: set[str] = set()
     cantidad_partidas = 0
     partidas_sin_uuid = 0
+    rutas_parquet = parquet_paths(partes)
+    if rutas_parquet is not None:
+        archivos, huella = _preparar_archivos_cache((nombre, contenido))
+        uuids, cantidad_partidas, partidas_sin_uuid = (
+            _uuids_divisas_emitidos_parquet_cache(
+                archivos[0][0], archivos[0][1], huella
+            )
+        )
+        uuids_divisas.update(uuids)
+        log_paso("Ingresos | Productos emitidos | Motor DuckDB")
+    else:
+        log_paso("Ingresos | Productos emitidos | Motor Pandas")
 
-    for nombre_parte, contenido_parte in partes:
+    for nombre_parte, contenido_parte in (() if rutas_parquet is not None else partes):
         columnas_disponibles = _columnas_archivo(
             nombre_parte, contenido_parte, CODIGO_VERSION
         )

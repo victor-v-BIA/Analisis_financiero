@@ -11,6 +11,7 @@ from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, Tabl
 from reportlab.pdfgen import canvas
 
 from debug_log import log_paso
+from utils import ejecutar_con_semaforo, semaforo_generacion_pdf
 
 
 class StatusBadge(Flowable):
@@ -293,7 +294,7 @@ def plotly_fig_to_reportlab_image(
     img_buffer.seek(0)
     return RLImage(img_buffer, width=calc_width, height=calc_height)
 
-def generate_modular_pdf(
+def _generate_modular_pdf(
     title: str,
     subtitle: str,
     elements: list
@@ -750,3 +751,17 @@ def generate_modular_pdf(
     pdf_bytes = buffer.getvalue()
     log_paso("Fin de generación de PDF")
     return pdf_bytes
+
+
+def generate_modular_pdf(
+    title: str,
+    subtitle: str,
+    elements: list
+) -> bytes:
+    return ejecutar_con_semaforo(
+        semaforo_generacion_pdf(),
+        _generate_modular_pdf,
+        title,
+        subtitle,
+        elements,
+    )

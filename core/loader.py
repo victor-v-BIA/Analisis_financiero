@@ -5,6 +5,8 @@ validar columnas, limpiar formatos de texto/fechas y gestionar la caché de Stre
 '''
 import os
 import tempfile
+import threading
+import time
 import uuid
 
 os.environ.setdefault("ARROW_DEFAULT_MEMORY_POOL", "system")
@@ -19,9 +21,20 @@ import hashlib
 import numpy as np
 from pathlib import Path
 from zipfile import ZipFile
+from core.duckdb_engine import (
+    column_expression,
+    date_expression,
+    duckdb_session,
+    number_expression,
+    parquet_paths,
+    parquet_scan_sql,
+    parquet_schema,
+    uuid_expression,
+)
 from utils import (_ArchivoMem, _ArchivoSubidoEnDisco, _ContenidoEnDisco,
                    ContenidoArchivo, _nb,
-                   _norm, a_numero, a_fecha, buscar_columna)
+                   _norm, a_numero, a_fecha, buscar_columna,
+                   tocar_archivo_temporal)
 from debug_log import log_df, log_paso
 from config import (CODIGO_VERSION, COLS_FACTURAS,
                     COLS_COMPLEMENTOS,COLS_COMPLEMENTOS_OPCIONALES,
@@ -29,6 +42,77 @@ from config import (CODIGO_VERSION, COLS_FACTURAS,
                     RUTA_ITAEE_DEFAULT, RUTA_INPP_DEFAULT, RUTA_INPC_DEFAULT,
                     PREFIJO_DIVISAS, DIAS_DESFASE_ALERTA, COLUMNAS_OPERACIONES_DIVISAS,COLS_EMITIDOS_PRODUCTOS,
                     COLS_EMITIDOS_PRODUCTOS_OPC,ETIQUETA_CLAVE_GENERICA,CLASE_GENERICA_SAT)
+
+_INTERVALO_LIMPIEZA_TEMPORALES = 900
+_ultima_limpieza_temporales: float | None = None
+_bloqueo_limpieza_temporales = threading.Lock()
+
+
+def limpiar_temporales_expirados(ttl_segundos: int = 7200) -> int:
+    """Elimina cargas temporales expiradas, respetando las referencias activas."""
+    global _ultima_limpieza_temporales
+
+    ahora_monotonico = time.monotonic()
+    with _bloqueo_limpieza_temporales:
+        if (
+            _ultima_limpieza_temporales is not None
+            and ahora_monotonico - _ultima_limpieza_temporales
+            < _INTERVALO_LIMPIEZA_TEMPORALES
+        ):
+            return 0
+        _ultima_limpieza_temporales = ahora_monotonico
+
+    carpeta_raiz = Path(tempfile.gettempdir()) / "st_uploads"
+    if not carpeta_raiz.is_dir():
+        return 0
+
+    rutas_activas = set()
+    for clave, metadatos in st.session_state.items():
+        if not clave.startswith("uploaded_meta_") or not isinstance(metadatos, dict):
+            continue
+        for metadata in metadatos.values():
+            ruta = metadata.get("path")
+            if ruta:
+                rutas_activas.add(os.path.abspath(os.fspath(ruta)))
+
+    limite = time.time() - max(0, ttl_segundos)
+    eliminados = 0
+    for raiz, directorios, archivos in os.walk(carpeta_raiz, topdown=False):
+        for nombre in archivos:
+            ruta = os.path.abspath(os.path.join(raiz, nombre))
+            if ruta in rutas_activas:
+                continue
+            try:
+                if os.path.getmtime(ruta) < limite:
+                    os.remove(ruta)
+                    eliminados += 1
+            except (FileNotFoundError, OSError):
+                pass
+
+        for nombre in directorios:
+            ruta = os.path.abspath(os.path.join(raiz, nombre))
+            if any(
+                activa == ruta or activa.startswith(ruta + os.sep)
+                for activa in rutas_activas
+            ):
+                continue
+            try:
+                if os.path.getmtime(ruta) < limite:
+                    os.rmdir(ruta)
+            except (FileNotFoundError, OSError):
+                pass
+    return eliminados
+
+
+def archivos_subidos_persistidos(scope: str) -> list[_ArchivoSubidoEnDisco]:
+    """Reconstruye archivos subidos desde sus metadatos ligeros de sesión."""
+    metadatos = st.session_state.get(f"uploaded_meta_{scope}", {})
+    return [
+        _ArchivoSubidoEnDisco(nombre, file_id, Path(metadata["path"]), metadata["hash"])
+        for file_id, metadata in metadatos.items()
+        for nombre in (metadata["name"],)
+        if Path(metadata["path"]).is_file()
+    ]
 
 
 def _liberar_memoria_arrow() -> None:
@@ -42,6 +126,10 @@ def materializar_archivos_subidos(
     contenidos_conservados=(),
 ) -> list[_ArchivoSubidoEnDisco]:
     """Persiste uploads una vez por file_id y conserva solo metadatos en session_state."""
+    archivos = tuple(archivos or ())
+    if archivos:
+        limpiar_temporales_expirados()
+
     meta_key = f"uploaded_meta_{scope}"
     session_key = f"uploaded_session_{scope}"
     metadatos = st.session_state.setdefault(meta_key, {})
@@ -82,7 +170,7 @@ def materializar_archivos_subidos(
         )
         prefijo = re.sub(r"[^A-Za-z0-9_-]", "_", file_id)[:48] or "upload"
         descriptor, temporal = tempfile.mkstemp(
-            prefix=f"{prefijo}_", suffix=".tmp", dir=carpeta
+            prefix=f"{prefijo}_", suffix=Path(archivo.name).suffix, dir=carpeta
         )
         digest = hashlib.sha256()
         try:
@@ -115,6 +203,8 @@ def materializar_archivos_subidos(
             "name": archivo.name,
             "hash": file_hash,
             "path": str(ruta_final),
+            "size": ruta_final.stat().st_size,
+            "extension": Path(archivo.name).suffix,
         }
         resultado.append(
             _ArchivoSubidoEnDisco(archivo.name, file_id, ruta_final, file_hash)
@@ -147,8 +237,10 @@ def materializar_archivos_subidos(
 
 def _origen_archivo(contenido):
     if isinstance(contenido, _ContenidoEnDisco):
+        tocar_archivo_temporal(contenido)
         return contenido.path
     if isinstance(contenido, (str, os.PathLike)):
+        tocar_archivo_temporal(contenido)
         return os.fspath(contenido)
     return io.BytesIO(contenido)
 
@@ -174,9 +266,11 @@ def _bytes_cacheables(archivo):
     elif hasattr(archivo, "getvalue") and not isinstance(archivo, bytes):
         archivo = archivo.getvalue()
     if isinstance(archivo, _ContenidoEnDisco):
+        tocar_archivo_temporal(archivo)
         return archivo
     if isinstance(archivo, (str, os.PathLike)):
         ruta = Path(os.fspath(archivo))
+        tocar_archivo_temporal(ruta)
         digest = hashlib.sha256()
         with ruta.open("rb") as origen:
             for chunk in iter(lambda: origen.read(1024 * 1024), b""):
@@ -191,6 +285,7 @@ def _normalizar_contenido_cache(
     nombre: str, contenido
 ) -> tuple[bytes | _ContenidoEnDisco | list[_ArchivoMem], str]:
     if isinstance(contenido, _ContenidoEnDisco):
+        tocar_archivo_temporal(contenido)
         huella = hashlib.sha256()
         huella.update(nombre.encode("utf-8"))
         huella.update(b"file")
@@ -1242,7 +1337,7 @@ def _procesar_archivo_economico(nombre: str, contenido: ContenidoArchivo, versio
                 return {"tipo": tipo, "series": series}
     return {"tipo": None, "series": {}}
 
-@st.cache_data(show_spinner="Procesando facturas…", max_entries=2, ttl=600)
+@st.cache_data(show_spinner="Procesando facturas…", max_entries=1, ttl=600)
 def _facturas_cache_procesar(nombre: str, _contenido, version: str, huella_contenido: str):
     log_paso(f"Inicio de procesamiento de facturas emitidas: {nombre}")
     resultado = leer_facturas(nombre, _contenido)
@@ -1259,7 +1354,7 @@ def _facturas_cache(nombre: str, contenido, version: str):
         nombre, contenido_normalizado, version, huella
     )
 
-@st.cache_data(show_spinner="Procesando facturación recibida…", max_entries=2, ttl=600)
+@st.cache_data(show_spinner="Procesando facturación recibida…", max_entries=1, ttl=600)
 def _facturas_egresos_cache_data(
     nombre: str, _contenido, version: str, huella_contenido: str
 ):
@@ -1280,7 +1375,7 @@ def _facturas_egresos_cache(nombre: str, contenido, version: str):
     )
 
 
-@st.cache_data(show_spinner="Procesando complementos de pago…", max_entries=2, ttl=600)
+@st.cache_data(show_spinner="Procesando complementos de pago…", max_entries=1, ttl=600)
 def _complementos_cache_data(
     nombre: str, _contenido, version: str, huella_contenido: str
 ):
@@ -1378,7 +1473,7 @@ def _columnas_archivo(nombre: str, contenido, version: str) -> list[str]:
     )
 
 
-@st.cache_data(show_spinner="Procesando bases CFDI...", max_entries=5, ttl=600)
+@st.cache_data(show_spinner="Procesando bases CFDI...", max_entries=2, ttl=600)
 def _cargar_base_cache_data(
     nombre: str,
     _contenido,
@@ -1754,13 +1849,31 @@ def _tiempos_cache_data(
     """Sección 4: `_tiempos_por_periodo` en caché (Egresos con los nombres canónicos de columna, como antes), por Año (`freq='Y'`) o
     por Año-Mes (`freq='M'`), limitado a los años de la ventana `anios` y con la línea de tiempo CONTINUA (del primer al último
     periodo con datos; los intermedios sin aplicaciones quedan con NaN, nunca con 0)."""
-    from core.finance_logic import _tiempos_por_periodo
+    from core.finance_logic import (
+        _tiempos_por_periodo,
+        _tiempos_por_periodo_parquet,
+    )
 
-    df_fac, df_pagos = cargar_base(_ArchivoMem(*_fac)), cargar_base(_ArchivoMem(*_pagos))
-    if lado == "proveedores":
-        df_fac = df_fac.rename(columns={"Fecha": "Fecha y Hora"})
-        df_pagos = df_pagos.rename(columns={"Documento Relacionado": "UUID DR"})
-    res = _tiempos_por_periodo(df_fac, df_pagos, freq)
+    rutas_facturas = parquet_paths(
+        _partes_archivo_clase_sat(_fac[0], _fac[1])
+    )
+    rutas_pagos = parquet_paths(
+        _partes_archivo_clase_sat(_pagos[0], _pagos[1])
+    )
+    res = (
+        _tiempos_por_periodo_parquet(rutas_facturas, rutas_pagos, freq)
+        if rutas_facturas is not None and rutas_pagos is not None
+        else None
+    )
+    if res is None:
+        log_paso("Dashboard Ejecutivo | Tiempos de pago | Motor Pandas")
+        df_fac, df_pagos = cargar_base(_ArchivoMem(*_fac)), cargar_base(_ArchivoMem(*_pagos))
+        if lado == "proveedores":
+            df_fac = df_fac.rename(columns={"Fecha": "Fecha y Hora"})
+            df_pagos = df_pagos.rename(columns={"Documento Relacionado": "UUID DR"})
+        res = _tiempos_por_periodo(df_fac, df_pagos, freq)
+    else:
+        log_paso("Dashboard Ejecutivo | Tiempos de pago | Motor DuckDB")
     filtrado = res.loc[np.array([int(m[:4]) in {int(a) for a in anios} for m in res.index], dtype=bool)]   # solo los 5 años de la ventana
     if not filtrado.empty:
         continuo = pd.period_range(filtrado.index.min(), filtrado.index.max(), freq=freq).astype(str)
@@ -2267,6 +2380,12 @@ def _file_uploader_persistente(etiqueta: str, tipos: list[str], clave: str) -> _
             archivo_temporal.name,
             archivo_temporal.getvalue(),
         )
+        st.session_state[version_key] = version + 1
+        log_paso(
+            "Constancia persistida en /tmp; se rota la key para liberar "
+            "el buffer del uploader"
+        )
+        st.rerun()
     else:
         materializar_archivos_subidos(
             [], scope=clave, contenidos_conservados=conservados
@@ -2277,7 +2396,13 @@ def _file_uploader_persistente(etiqueta: str, tipos: list[str], clave: str) -> _
         return None
 
     columna_archivo, columna_quitar = st.columns([5, 1])
-    columna_archivo.caption(f"Archivo guardado en esta sesión: {guardado[0]}")
+    try:
+        tamano = guardado[1].path.stat().st_size
+    except (AttributeError, FileNotFoundError):
+        tamano = len(guardado[1]) if isinstance(guardado[1], bytes) else 0
+    columna_archivo.caption(
+        f"Archivo guardado en esta sesión: {guardado[0]} · {tamano:,} bytes"
+    )
     if columna_quitar.button("Quitar", key=f"{clave}_quitar"):
         st.session_state.pop(archivo_key, None)
         st.session_state[version_key] = version + 1
@@ -3374,7 +3499,264 @@ def _agregar_atributos(
         destino[nombre] = destino.get(nombre, 0) + int(origen.get(nombre, 0))
 
 
-@st.cache_data(show_spinner="Leyendo los productos emitidos…", max_entries=1, ttl=600)
+def _orden_archivo_sql(rutas: list[str]) -> str:
+    casos = " ".join(
+        f"WHEN '{ruta.replace(chr(39), chr(39) * 2)}' THEN {indice}"
+        for indice, ruta in enumerate(rutas)
+    )
+    return f"CASE filename {casos} ELSE {len(rutas)} END"
+
+
+def _sql_clave_sat(expresion: str) -> str:
+    sin_decimal = f"regexp_replace(trim(coalesce({expresion}, '')), '\\\\.0$', '')"
+    return f"lpad({sin_decimal}, 8, '0')"
+
+
+def _sql_texto_normalizado(expresion: str) -> str:
+    return (
+        f"lower(translate(trim(coalesce({expresion}, '')), "
+        "'áéíóúüñÁÉÍÓÚÜÑ', 'aeiouunAEIOUUN'))"
+    )
+
+
+def _sql_numero_opcional(expresion: str) -> str:
+    numero = number_expression(expresion)
+    return f"CASE WHEN isfinite({numero}) THEN {numero} ELSE 0.0 END"
+
+
+def _emitidos_productos_parquet(
+    rutas_productos: list[str], rutas_encabezados: list[str]
+) -> pd.DataFrame:
+    """Cruza y resume productos emitidos dentro de DuckDB."""
+    with duckdb_session() as conexion:
+        columnas_productos = parquet_schema(conexion, rutas_productos)
+        columnas_encabezados = parquet_schema(conexion, rutas_encabezados)
+
+        p_clave = column_expression(columnas_productos, ("Clave SAT", "Clave"))
+        p_fecha = column_expression(columnas_productos, ("Fecha",))
+        p_importe = column_expression(columnas_productos, ("Importe",))
+        p_uuid = column_expression(columnas_productos, ("UUID CFDI Emitido",))
+        h_uuid = column_expression(columnas_encabezados, ("UUID",))
+        h_estatus = column_expression(columnas_encabezados, ("Estatus",))
+        h_tipo = column_expression(
+            columnas_encabezados,
+            ("Tipo Documento", "Tipo de Documento", "Tipo de Comprobante"),
+        )
+        requeridas = (
+            (p_clave, "Clave"),
+            (p_fecha, "Fecha"),
+            (p_importe, "Importe"),
+            (p_uuid, "UUID CFDI Emitido"),
+            (h_uuid, "UUID"),
+            (h_estatus, "Estatus"),
+            (h_tipo, "Tipo Documento"),
+        )
+        faltantes = [nombre for expresion, nombre in requeridas if expresion == "NULL"]
+        if faltantes:
+            raise KeyError(
+                "Faltan columnas requeridas para el resumen de productos emitidos: "
+                + ", ".join(faltantes)
+            )
+
+        p_descuento = column_expression(columnas_productos, ("Descuento",))
+        p_moneda = column_expression(columnas_productos, ("Moneda",), "''")
+        p_tc = number_expression(
+            column_expression(columnas_productos, ("Tipo de Cambio",))
+        )
+        p_tc_dof = number_expression(
+            column_expression(columnas_productos, ("Tipo de Cambio DOF",))
+        )
+        p_tras = _sql_numero_opcional(
+            column_expression(columnas_productos, ("Impuestos Trasladados",))
+        )
+        p_ret = _sql_numero_opcional(
+            column_expression(columnas_productos, ("Impuestos Retenidos",))
+        )
+        p_local_tras = _sql_numero_opcional(
+            column_expression(columnas_productos, ("Importe Local Trasladado",))
+        )
+        p_local_ret = _sql_numero_opcional(
+            column_expression(columnas_productos, ("Importe Local Retenido",))
+        )
+        h_tc = number_expression(
+            column_expression(columnas_encabezados, ("Tipo de Cambio",))
+        )
+        p_fecha_sql = date_expression(p_fecha)
+        p_clave_sql = _sql_clave_sat(p_clave)
+        p_uuid_sql = uuid_expression(p_uuid)
+        h_uuid_sql = uuid_expression(h_uuid)
+        estatus_sql = _sql_texto_normalizado("h.estatus")
+        tipo_sql = _sql_texto_normalizado("h.tipo")
+        moneda_sql = f"upper(trim(coalesce({p_moneda}, '')))"
+        factor_sql = (
+            f"CASE WHEN {moneda_sql} IN "
+            "('', 'NAN', 'NONE', 'NULL', '<NA>', 'MXN', 'PESO', 'PESOS', "
+            "'PESO MEXICANO', 'PESOS MEXICANOS') THEN 1.0 "
+            "WHEN isfinite(p.tc_producto) AND p.tc_producto > 0 "
+            "THEN p.tc_producto "
+            f"WHEN isfinite(h.tc_header) AND h.tc_header > 0 THEN h.tc_header "
+            "WHEN isfinite(p.tc_dof) AND p.tc_dof > 0 THEN p.tc_dof "
+            "ELSE NULL END"
+        )
+        usa_tc_dof_sql = (
+            f"{moneda_sql} NOT IN "
+            "('', 'NAN', 'NONE', 'NULL', '<NA>', 'MXN', 'PESO', 'PESOS', "
+            "'PESO MEXICANO', 'PESOS MEXICANOS') "
+            "AND NOT (isfinite(p.tc_producto) AND p.tc_producto > 0) "
+            "AND NOT (isfinite(h.tc_header) AND h.tc_header > 0) "
+            "AND isfinite(p.tc_dof) AND p.tc_dof > 0"
+        )
+        consulta_base = f"""
+            WITH p AS (
+                SELECT
+                    {p_uuid_sql} AS uuid,
+                    {p_clave_sql} AS clase,
+                    {p_fecha_sql} AS fecha,
+                    {number_expression(p_importe)} AS importe,
+                    {_sql_numero_opcional(p_descuento)} AS descuento,
+                    {moneda_sql} AS moneda,
+                    {p_tc} AS tc_producto,
+                    {p_tc_dof} AS tc_dof,
+                    {p_tras} AS impuestos_tras,
+                    {p_ret} AS impuestos_ret,
+                    {p_local_tras} AS local_tras,
+                    {p_local_ret} AS local_ret,
+                    {_orden_archivo_sql(rutas_productos)} AS archivo_orden,
+                    file_row_number AS fila_orden
+                FROM {parquet_scan_sql(include_file_order=True)}
+            ),
+            h_raw AS (
+                SELECT
+                    {h_uuid_sql} AS uuid,
+                    trim(coalesce({h_estatus}, '')) AS estatus,
+                    trim(coalesce({h_tipo}, '')) AS tipo,
+                    {h_tc} AS tc_header,
+                    {_orden_archivo_sql(rutas_encabezados)} AS archivo_orden,
+                    file_row_number AS fila_orden
+                FROM {parquet_scan_sql(include_file_order=True)}
+            ),
+            h_ranked AS (
+                SELECT *, row_number() OVER (
+                    PARTITION BY uuid ORDER BY archivo_orden, fila_orden
+                ) AS orden_uuid
+                FROM h_raw
+                WHERE uuid <> ''
+            ),
+            h AS (
+                SELECT * EXCLUDE (orden_uuid) FROM h_ranked WHERE orden_uuid = 1
+            ),
+            cruzado AS (
+                SELECT
+                    p.*,
+                    h.uuid IS NOT NULL AS tiene_cruce,
+                    h.estatus,
+                    h.tipo,
+                    h.tc_header,
+                    {estatus_sql} IN ('activo', 'vigente') AS estatus_valido,
+                    {tipo_sql} IN ('factura', 'ingreso', 'i') AS tipo_valido,
+                    {factor_sql} AS factor,
+                    ({usa_tc_dof_sql}) AS usa_tc_dof
+                FROM p
+                LEFT JOIN h ON p.uuid = h.uuid
+            ),
+            admisibles AS (
+                SELECT * FROM cruzado
+                WHERE tiene_cruce AND estatus_valido AND tipo_valido
+            ),
+            candidatos AS (
+                SELECT *,
+                    row_number() OVER (
+                        PARTITION BY uuid ORDER BY archivo_orden, fila_orden
+                    ) = 1 AS primera_partida
+                FROM admisibles
+                WHERE fecha IS NOT NULL
+                    AND importe IS NOT NULL AND isfinite(importe)
+                    AND regexp_matches(clase, '^[0-9]{{8}}$')
+                    AND factor IS NOT NULL AND isfinite(factor)
+            ),
+            validos AS (
+                SELECT
+                    year(fecha)::INTEGER AS anio,
+                    clase,
+                    (importe - descuento) * factor AS subtotal_mxn,
+                    (impuestos_tras + CASE WHEN primera_partida THEN local_tras ELSE 0.0 END)
+                        * factor AS impuestos_tras_mxn,
+                    (impuestos_ret + CASE WHEN primera_partida THEN local_ret ELSE 0.0 END)
+                        * factor AS impuestos_ret_mxn,
+                    usa_tc_dof
+                FROM candidatos
+            )
+        """
+        parametros = [rutas_productos, rutas_encabezados]
+        filas = conexion.execute(
+            consulta_base
+            + """
+            SELECT
+                anio AS Anio,
+                clase AS Clase,
+                sum(subtotal_mxn) AS SubTotal_Neto_MXN,
+                sum(subtotal_mxn + impuestos_tras_mxn - impuestos_ret_mxn)
+                    AS Monto_MXN,
+                sum(subtotal_mxn + impuestos_tras_mxn - impuestos_ret_mxn)
+                    AS Monto
+            FROM validos
+            GROUP BY anio, clase
+            ORDER BY anio, clase
+            """,
+            parametros,
+        ).fetchdf()
+        metricas = conexion.execute(
+            consulta_base
+            + """
+            SELECT
+                count(*) FILTER (WHERE NOT tiene_cruce) AS filas_sin_cruce,
+                count(*) FILTER (WHERE tiene_cruce AND NOT tipo_valido)
+                    AS filas_ncr_excluidas,
+                count(*) FILTER (WHERE tiene_cruce AND NOT estatus_valido)
+                    AS filas_cancelados_excluidas,
+                count(*) FILTER (
+                    WHERE tiene_cruce AND estatus_valido AND tipo_valido
+                        AND factor IS NULL
+                ) AS filas_sin_tipo_cambio,
+                count(*) FILTER (
+                    WHERE tiene_cruce AND estatus_valido AND tipo_valido
+                        AND factor IS NOT NULL AND isfinite(factor)
+                        AND (
+                            fecha IS NULL OR importe IS NULL OR NOT isfinite(importe)
+                            OR NOT regexp_matches(clase, '^[0-9]{8}$')
+                        )
+                ) AS filas_descartadas
+            FROM cruzado
+            """,
+            parametros,
+        ).fetchone()
+        filas_tc_dof = conexion.execute(
+            consulta_base
+            + "SELECT count(*) FROM validos WHERE usa_tc_dof",
+            parametros,
+        ).fetchone()[0]
+
+    columnas = ["Anio", "Clase", "Monto_MXN", "SubTotal_Neto_MXN", "Monto"]
+    if filas.empty:
+        filas = pd.DataFrame(columns=columnas)
+    else:
+        filas["Anio"] = filas["Anio"].astype("int16")
+        filas["Clase"] = filas["Clase"].astype("category")
+        filas = filas.loc[:, columnas]
+    filas.attrs.update({
+        "filas_sin_cruce": int(metricas[0]),
+        "filas_ncr_excluidas": int(metricas[1]),
+        "filas_cancelados_excluidas": int(metricas[2]),
+        "filas_descartadas": int(metricas[4]),
+        "filas_sin_tipo_cambio": int(metricas[3]),
+        "filas_tc_dof": int(filas_tc_dof),
+    })
+    log_paso("Barrido y Visoría | Productos emitidos procesados | Motor DuckDB")
+    log_df("Barrido y Visoría | Resumen emitidos DuckDB", filas)
+    return filas
+
+
+@st.cache_data(show_spinner="Leyendo los productos emitidos…", max_entries=4, ttl=600)
 def _emitidos_productos_resumen_cache(
     _nombre: str,
     _contenido,
@@ -3383,6 +3765,14 @@ def _emitidos_productos_resumen_cache(
     file_hash: str,
     version: str,
 ) -> pd.DataFrame:
+    rutas_productos = parquet_paths(_partes_archivo_clase_sat(_nombre, _contenido))
+    rutas_encabezados = parquet_paths(
+        _partes_archivo_clase_sat(_nombre_encabezados, _contenido_encabezados)
+    )
+    if rutas_productos is not None and rutas_encabezados is not None:
+        return _emitidos_productos_parquet(rutas_productos, rutas_encabezados)
+
+    log_paso("Barrido y Visoría | Productos emitidos | Motor Pandas")
     productos = _partes_archivo_clase_sat(_nombre, _contenido)
     encabezados_partes = _partes_archivo_clase_sat(
         _nombre_encabezados, _contenido_encabezados
@@ -3422,6 +3812,295 @@ def _emitidos_productos_resumen_cache(
     resultado = _consolidar_resumenes_productos_sat(resumenes)
     resultado.attrs.update(atributos)
     return resultado
+
+
+def _egresos_productos_parquet(
+    rutas_productos: list[str], rutas_encabezados: list[str]
+) -> pd.DataFrame | None:
+    """Cruza por UUID y agrega productos recibidos sin materializar el lote en Pandas."""
+    with duckdb_session() as conexion:
+        columnas_productos = parquet_schema(conexion, rutas_productos)
+        columnas_encabezados = parquet_schema(conexion, rutas_encabezados)
+        p_uuid = column_expression(
+            columnas_productos, ("UUID CFDI Recibido",)
+        )
+        if p_uuid == "NULL":
+            return None
+
+        p_clave = column_expression(columnas_productos, ("Codigo SAT", "Clave"))
+        p_fecha = column_expression(
+            columnas_productos,
+            ("Fecha y Hora", "Fecha de Emision", "Fecha Emision", "Fecha"),
+        )
+        p_importe = column_expression(columnas_productos, ("Importe",))
+        h_uuid = column_expression(columnas_encabezados, ("UUID",))
+        h_estatus = column_expression(columnas_encabezados, ("Estatus",))
+        h_tipo = column_expression(
+            columnas_encabezados,
+            ("Tipo Documento", "Tipo de Documento", "Tipo de Comprobante"),
+        )
+        requeridas = (
+            (p_clave, "Codigo SAT o Clave"),
+            (p_fecha, "Fecha"),
+            (p_importe, "Importe"),
+            (column_expression(columnas_productos, ("Impuestos Trasladados",)),
+             "Impuestos Trasladados"),
+            (column_expression(columnas_productos, ("Impuestos Retenidos",)),
+             "Impuestos Retenidos"),
+            (h_uuid, "UUID"),
+            (h_estatus, "Estatus"),
+            (h_tipo, "Tipo Documento"),
+        )
+        faltantes = [nombre for expresion, nombre in requeridas if expresion == "NULL"]
+        if faltantes:
+            raise KeyError("Faltan columnas requeridas: " + ", ".join(faltantes))
+
+        p_moneda = column_expression(columnas_productos, ("Moneda",), "''")
+        p_tc = number_expression(
+            column_expression(columnas_productos, ("Tipo de Cambio",))
+        )
+        p_tc_dof = number_expression(
+            column_expression(columnas_productos, ("Tipo de Cambio DOF",))
+        )
+        p_descuento = _sql_numero_opcional(
+            column_expression(columnas_productos, ("Descuento",))
+        )
+        p_tras = _sql_numero_opcional(
+            column_expression(columnas_productos, ("Impuestos Trasladados",))
+        )
+        p_ret = _sql_numero_opcional(
+            column_expression(columnas_productos, ("Impuestos Retenidos",))
+        )
+        p_local_tras = _sql_numero_opcional(
+            column_expression(columnas_productos, ("Importe Local Trasladado",))
+        )
+        p_local_ret = _sql_numero_opcional(
+            column_expression(columnas_productos, ("Importe Local Retenido",))
+        )
+        h_tc = number_expression(
+            column_expression(columnas_encabezados, ("Tipo de Cambio",))
+        )
+        p_uuid_sql = uuid_expression(p_uuid)
+        h_uuid_sql = uuid_expression(h_uuid)
+        clave_sql = _sql_clave_sat(p_clave)
+        fecha_sql = date_expression(p_fecha)
+        moneda_sql = f"upper(trim(coalesce({p_moneda}, '')))"
+        status_sql = _sql_texto_normalizado("h.estatus")
+        tipo_sql = _sql_texto_normalizado("h.tipo")
+        factor_sql = (
+            f"CASE WHEN {moneda_sql} IN "
+            "('', 'NAN', 'NONE', 'NULL', '<NA>', 'MXN', 'PESO', 'PESOS', "
+            "'PESO MEXICANO', 'PESOS MEXICANOS') THEN 1.0 "
+            "WHEN isfinite(p.tc_producto) AND p.tc_producto > 0 "
+            "THEN p.tc_producto "
+            f"WHEN isfinite(h.tc_header) AND h.tc_header > 0 THEN h.tc_header "
+            "WHEN isfinite(p.tc_dof) AND p.tc_dof > 0 THEN p.tc_dof "
+            "ELSE NULL END"
+        )
+        usa_tc_dof_sql = (
+            f"{moneda_sql} NOT IN "
+            "('', 'NAN', 'NONE', 'NULL', '<NA>', 'MXN', 'PESO', 'PESOS', "
+            "'PESO MEXICANO', 'PESOS MEXICANOS') "
+            "AND NOT (isfinite(p.tc_producto) AND p.tc_producto > 0) "
+            "AND NOT (isfinite(h.tc_header) AND h.tc_header > 0) "
+            "AND isfinite(p.tc_dof) AND p.tc_dof > 0"
+        )
+        consulta_base = f"""
+            WITH p AS (
+                SELECT
+                    {p_uuid_sql} AS uuid,
+                    {clave_sql} AS clase,
+                    {fecha_sql} AS fecha,
+                    {number_expression(p_importe)} AS importe,
+                    {p_descuento} AS descuento,
+                    {moneda_sql} AS moneda,
+                    {p_tc} AS tc_producto,
+                    {p_tc_dof} AS tc_dof,
+                    {p_tras} AS impuestos_tras,
+                    {p_ret} AS impuestos_ret,
+                    {p_local_tras} AS local_tras,
+                    {p_local_ret} AS local_ret,
+                    {_orden_archivo_sql(rutas_productos)} AS archivo_orden,
+                    file_row_number AS fila_orden
+                FROM {parquet_scan_sql(include_file_order=True)}
+            ),
+            h_raw AS (
+                SELECT
+                    {h_uuid_sql} AS uuid,
+                    trim(coalesce({h_estatus}, '')) AS estatus,
+                    trim(coalesce({h_tipo}, '')) AS tipo,
+                    {h_tc} AS tc_header,
+                    {_orden_archivo_sql(rutas_encabezados)} AS archivo_orden,
+                    file_row_number AS fila_orden
+                FROM {parquet_scan_sql(include_file_order=True)}
+            ),
+            h_ranked AS (
+                SELECT *, row_number() OVER (
+                    PARTITION BY uuid ORDER BY archivo_orden, fila_orden
+                ) AS orden_uuid
+                FROM h_raw
+                WHERE uuid <> ''
+            ),
+            h AS (
+                SELECT * EXCLUDE (orden_uuid) FROM h_ranked WHERE orden_uuid = 1
+            ),
+            p_local AS (
+                SELECT *,
+                    starts_with(clase, '841216') AS es_divisa
+                FROM p
+            ),
+            locales_rankeados AS (
+                SELECT uuid, archivo_orden, fila_orden,
+                    row_number() OVER (
+                        PARTITION BY uuid ORDER BY archivo_orden, fila_orden
+                    ) AS orden_local
+                FROM p
+                WHERE regexp_matches(clase, '^[0-9]{{8}}$')
+                    AND fecha IS NOT NULL
+                    AND importe IS NOT NULL AND isfinite(importe)
+                    AND NOT starts_with(clase, '841216')
+                    AND uuid <> ''
+            ),
+            cruzado AS (
+                SELECT
+                    p.*,
+                    h.uuid IS NOT NULL AS tiene_cruce,
+                    h.estatus,
+                    h.tipo,
+                    h.tc_header,
+                    {status_sql} AS estatus_norm,
+                    {tipo_sql} AS tipo_norm,
+                    {factor_sql} AS factor,
+                    ({usa_tc_dof_sql}) AS usa_tc_dof,
+                    CASE WHEN l.orden_local = 1
+                        THEN local_tras ELSE 0.0 END AS local_tras_dedup,
+                    CASE WHEN l.orden_local = 1
+                        THEN local_ret ELSE 0.0 END AS local_ret_dedup,
+                    (p.uuid <> '') AS documento_valido
+                FROM p_local p
+                LEFT JOIN locales_rankeados l
+                    ON p.uuid = l.uuid
+                    AND p.archivo_orden = l.archivo_orden
+                    AND p.fila_orden = l.fila_orden
+                LEFT JOIN h ON p.uuid = h.uuid
+            ),
+            clasificado AS (
+                SELECT *,
+                    tiene_cruce
+                        AND estatus_norm IN ('activo', 'vigente')
+                        AND tipo_norm IN ('factura', 'ingreso', 'i')
+                        AS documento_admisible,
+                    tiene_cruce AND (
+                        tipo_norm = 'e'
+                        OR contains(tipo_norm, 'egreso')
+                        OR contains(tipo_norm, 'ncr')
+                        OR contains(tipo_norm, 'nota de credito')
+                        OR contains(tipo_norm, 'nota credito')
+                    ) AS es_ncr,
+                    tiene_cruce AND contains(estatus_norm, 'cancel')
+                        AS es_cancelado
+                FROM cruzado
+            ),
+            preparados AS (
+                SELECT *,
+                    (
+                        regexp_matches(clase, '^[0-9]{{8}}$')
+                        AND fecha IS NOT NULL
+                        AND importe IS NOT NULL AND isfinite(importe)
+                        AND factor IS NOT NULL AND isfinite(factor)
+                    ) AS base_valida
+                FROM clasificado
+            ),
+            validos AS (
+                SELECT
+                    year(fecha)::INTEGER AS anio,
+                    clase,
+                    (importe - descuento) * factor AS subtotal_mxn,
+                    (impuestos_tras + local_tras_dedup) * factor
+                        AS impuestos_tras_mxn,
+                    (impuestos_ret + local_ret_dedup) * factor
+                        AS impuestos_ret_mxn,
+                    usa_tc_dof
+                FROM preparados
+                WHERE documento_admisible AND NOT es_divisa AND base_valida
+            )
+        """
+        parametros = [rutas_productos, rutas_encabezados]
+        resumen = conexion.execute(
+            consulta_base
+            + """
+            SELECT
+                anio AS Anio,
+                clase AS Clase,
+                sum(subtotal_mxn + impuestos_tras_mxn - impuestos_ret_mxn)
+                    AS Monto_MXN,
+                sum(subtotal_mxn) AS SubTotal_Neto_MXN,
+                sum(subtotal_mxn + impuestos_tras_mxn - impuestos_ret_mxn)
+                    AS Monto
+            FROM validos
+            GROUP BY anio, clase
+            ORDER BY anio, clase
+            """,
+            parametros,
+        ).fetchdf()
+        metricas = conexion.execute(
+            consulta_base
+            + """
+            SELECT
+                count(*) FILTER (WHERE es_divisa) AS filas_divisas,
+                count(*) FILTER (WHERE tiene_cruce AND es_ncr)
+                    AS filas_ncr,
+                count(DISTINCT CASE WHEN tiene_cruce AND es_ncr AND documento_valido
+                    THEN uuid END) AS comprobantes_ncr,
+                count(*) FILTER (WHERE es_cancelado) AS filas_cancelados,
+                count(DISTINCT CASE WHEN es_cancelado AND documento_valido
+                    THEN uuid END) AS comprobantes_cancelados,
+                count(*) FILTER (WHERE NOT tiene_cruce) AS filas_sin_cruce,
+                count(DISTINCT CASE WHEN NOT tiene_cruce AND documento_valido
+                    THEN uuid END) AS comprobantes_sin_cruce,
+                count(*) FILTER (
+                    WHERE documento_admisible AND NOT es_divisa AND factor IS NULL
+                ) AS filas_sin_tc,
+                count(*) FILTER (
+                    WHERE documento_admisible AND NOT es_divisa
+                        AND base_valida AND usa_tc_dof
+                ) AS filas_tc_dof,
+                count(*) FILTER (
+                    WHERE documento_admisible AND NOT es_divisa
+                        AND factor IS NOT NULL AND isfinite(factor)
+                        AND NOT base_valida
+                ) AS filas_descartadas,
+                count(DISTINCT CASE WHEN es_divisa AND documento_valido
+                    THEN uuid END) AS comprobantes_divisas
+            FROM preparados
+            """,
+            parametros,
+        ).fetchone()
+
+    columnas = ["Anio", "Clase", "Monto_MXN", "SubTotal_Neto_MXN", "Monto"]
+    if resumen.empty:
+        resumen = pd.DataFrame(columns=columnas)
+    else:
+        resumen["Anio"] = resumen["Anio"].astype("int16")
+        resumen["Clase"] = resumen["Clase"].astype("category")
+        resumen = resumen.loc[:, columnas]
+    resumen.attrs.update({
+        "modo_cruce": "UUID CFDI Recibido",
+        "filas_divisas_excluidas": int(metricas[0]),
+        "comprobantes_divisas_excluidos": int(metricas[10]),
+        "filas_ncr_excluidas": int(metricas[1]),
+        "comprobantes_ncr_excluidos": int(metricas[2]),
+        "filas_cancelados_excluidas": int(metricas[3]),
+        "comprobantes_cancelados_excluidos": int(metricas[4]),
+        "filas_sin_cruce": int(metricas[5]),
+        "comprobantes_sin_cruce": int(metricas[6]),
+        "filas_sin_tipo_cambio": int(metricas[7]),
+        "filas_tc_dof": int(metricas[8]),
+        "filas_descartadas": int(metricas[9]),
+    })
+    log_paso("Barrido y Visoría | Productos recibidos procesados | Motor DuckDB")
+    log_df("Barrido y Visoría | Resumen recibidos DuckDB", resumen)
+    return resumen
 
 
 def _egresos_productos_por_lotes(
@@ -3581,7 +4260,7 @@ def _egresos_productos_por_lotes(
     return resultado
 
 
-@st.cache_data(show_spinner="Procesando productos recibidos…", max_entries=1, ttl=600)
+@st.cache_data(show_spinner="Procesando productos recibidos…", max_entries=4, ttl=600)
 def _egresos_productos_resumen_cache(
     _nombre: str,
     _contenido,
@@ -3590,6 +4269,18 @@ def _egresos_productos_resumen_cache(
     file_hash: str,
     version: str,
 ) -> pd.DataFrame:
+    rutas_productos = parquet_paths(_partes_archivo_clase_sat(_nombre, _contenido))
+    rutas_encabezados = parquet_paths(
+        _partes_archivo_clase_sat(_nombre_encabezados, _contenido_encabezados)
+    )
+    if rutas_productos is not None and rutas_encabezados is not None:
+        resultado_duckdb = _egresos_productos_parquet(
+            rutas_productos, rutas_encabezados
+        )
+        if resultado_duckdb is not None:
+            return resultado_duckdb
+
+    log_paso("Barrido y Visoría | Productos recibidos | Motor Pandas")
     return _egresos_productos_por_lotes(
         _nombre, _contenido, _nombre_encabezados, _contenido_encabezados
     )

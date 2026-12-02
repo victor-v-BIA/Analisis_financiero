@@ -21,12 +21,12 @@ class IncomeExpenseDetailTests(unittest.TestCase):
 
         with patch(
             "views.income_expense_detail.st.pills",
-            return_value="50%",
+            return_value="80%",
         ):
             n_clases, modo = _seleccionar_corte_clases(detalle, key="test_corte")
 
-        self.assertEqual(modo, "50%")
-        self.assertEqual(n_clases, 1)
+        self.assertEqual(modo, "80%")
+        self.assertEqual(n_clases, 2)
 
     def test_pdf_bar_chart_normalizes_distribution_to_100_percent(self):
         fig = fig_barra_distribucion_100(

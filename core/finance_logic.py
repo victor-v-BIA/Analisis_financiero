@@ -20,6 +20,14 @@ from core.loader import (_facturas_cache,excluir_años_incompletos,
 from utils import(_resolver_fecha_pagos, a_fecha, _mxn, _nombre_abreviado, a_numero,
                   _columna_unica,buscar_columna, _rango_meses_texto, _monto_por_cuota)
 from debug_log import log_df, log_paso
+from core.duckdb_engine import (
+    column_expression,
+    date_expression,
+    duckdb_session,
+    number_expression,
+    parquet_scan_sql,
+    parquet_schema,
+)
 
 
 def resumen_mensual(facturas: pd.DataFrame, complementos: pd.DataFrame, ejercicios: list[int]) -> pd.DataFrame:
@@ -535,6 +543,148 @@ def _tiempos_por_periodo(df_fac: pd.DataFrame, df_pagos: pd.DataFrame, freq: str
     out.index.name = "Periodo"
     out.attrs["n_sin_periodo"] = int(sin_fecha.sum())
     return out
+
+
+def _tiempos_por_periodo_parquet(
+    rutas_facturas: list[str], rutas_pagos: list[str], freq: str = "M"
+) -> pd.DataFrame | None:
+    """Calcula los plazos desde Parquet sin materializar las bases completas."""
+    if freq not in {"M", "Y"}:
+        raise ValueError("freq debe ser 'M' o 'Y'.")
+
+    columnas = ["dias_promedio", "dias_mediana", "n_validos", "monto_valido"]
+    vacio = pd.DataFrame(
+        columns=columnas,
+        index=pd.Index([], name="Periodo", dtype="object"),
+    )
+    vacio.attrs["n_sin_periodo"] = 0
+
+    def orden_archivo_sql(rutas: list[str]) -> str:
+        casos = " ".join(
+            f"WHEN '{ruta.replace(chr(39), chr(39) * 2)}' THEN {indice}"
+            for indice, ruta in enumerate(rutas)
+        )
+        return f"CASE filename {casos} ELSE {len(rutas)} END"
+
+    with duckdb_session() as conexion:
+        columnas_facturas = parquet_schema(conexion, rutas_facturas)
+        columnas_pagos = parquet_schema(conexion, rutas_pagos)
+        fac_uuid = column_expression(columnas_facturas, ("UUID",))
+        fac_estatus = column_expression(columnas_facturas, ("Estatus",))
+        fac_tipo = column_expression(
+            columnas_facturas,
+            ("Tipo Documento", "Tipo de Documento", "Tipo de Comprobante"),
+        )
+        fac_fecha = column_expression(
+            columnas_facturas, ("Fecha y Hora", "Fecha")
+        )
+        pago_uuid = column_expression(
+            columnas_pagos,
+            ("UUID DR", "Documento Relacionado", "UUID Relacionado"),
+        )
+        pago_fecha = column_expression(
+            columnas_pagos, ("Fecha de Pago", "Fecha Pago")
+        )
+        pago_monto = column_expression(columnas_pagos, ("Monto MXN",))
+        pago_estatus = column_expression(columnas_pagos, ("Estatus",))
+
+        if any(
+            expresion == "NULL"
+            for expresion in (
+                fac_uuid,
+                fac_estatus,
+                fac_tipo,
+                fac_fecha,
+                pago_uuid,
+                pago_fecha,
+                pago_monto,
+            )
+        ):
+            return None
+
+        texto_fac_estatus = f"upper(trim(coalesce({fac_estatus}, '')))"
+        texto_fac_tipo = f"upper(trim(coalesce({fac_tipo}, '')))"
+        texto_pago_estatus = (
+            "TRUE"
+            if pago_estatus == "NULL"
+            else (
+                f"upper(trim(coalesce({pago_estatus}, ''))) "
+                "NOT IN ('CANCELADO', 'CANCELADA')"
+            )
+        )
+        monto = number_expression(pago_monto)
+        if freq == "M":
+            periodo = "strftime(fecha_pago, '%Y-%m')"
+        else:
+            periodo = "strftime(fecha_pago, '%Y')"
+
+        consulta = f"""
+            WITH facturas_crudas AS (
+                SELECT
+                    CAST({fac_uuid} AS VARCHAR) AS uuid,
+                    {date_expression(fac_fecha)} AS fecha_emision,
+                    {orden_archivo_sql(rutas_facturas)} AS archivo_orden,
+                    file_row_number AS fila_orden
+                FROM {parquet_scan_sql(include_file_order=True)}
+                WHERE {texto_fac_estatus} IN ('VIGENTE', 'ACTIVO')
+                    AND {texto_fac_tipo} IN ('I', 'FACTURA')
+            ),
+            facturas AS (
+                SELECT uuid, fecha_emision
+                FROM facturas_crudas
+                WHERE fecha_emision IS NOT NULL
+                QUALIFY row_number() OVER (
+                    PARTITION BY uuid ORDER BY archivo_orden, fila_orden
+                ) = 1
+            ),
+            pagos AS (
+                SELECT
+                    CAST({pago_uuid} AS VARCHAR) AS uuid_dr,
+                    {date_expression(pago_fecha)} AS fecha_pago,
+                    CASE WHEN {monto} IS NULL OR isnan({monto})
+                        THEN 0.0 ELSE {monto} END AS monto
+                FROM {parquet_scan_sql(include_file_order=True)}
+                WHERE {texto_pago_estatus}
+            ),
+            aplicaciones AS (
+                SELECT
+                    pagos.fecha_pago,
+                    facturas.fecha_emision,
+                    pagos.monto,
+                    date_diff('day', facturas.fecha_emision, pagos.fecha_pago) AS dias
+                FROM pagos
+                INNER JOIN facturas
+                    ON pagos.uuid_dr IS NOT DISTINCT FROM facturas.uuid
+            ),
+            validas AS (
+                SELECT *, {periodo} AS periodo
+                FROM aplicaciones
+                WHERE fecha_pago IS NOT NULL
+                    AND fecha_emision IS NOT NULL
+                    AND dias >= 0
+            )
+            SELECT
+                periodo AS Periodo,
+                sum(dias * monto) / nullif(sum(monto), 0) AS dias_promedio,
+                median(dias) AS dias_mediana,
+                count(*)::BIGINT AS n_validos,
+                sum(monto) AS monto_valido
+            FROM validas
+            GROUP BY periodo
+            ORDER BY periodo
+        """
+        resultado = conexion.execute(
+            consulta, [rutas_facturas, rutas_pagos]
+        ).fetchdf()
+
+    if resultado.empty:
+        return vacio
+    resultado = resultado.set_index("Periodo").loc[:, columnas]
+    resultado.index = resultado.index.astype(str)
+    resultado.index.name = "Periodo"
+    resultado["n_validos"] = resultado["n_validos"].astype("int64")
+    resultado.attrs["n_sin_periodo"] = 0
+    return resultado
 
 
 def _valor_mxn_facturas(df: pd.DataFrame, metodo_pago: str | None) -> tuple[pd.Series | None, str | None, int]:

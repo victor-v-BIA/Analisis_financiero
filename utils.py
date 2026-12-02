@@ -3,14 +3,61 @@ Funciones de propósito general para formateo, normalización de textos, convers
 '''
 import os
 import re
+import tempfile
+import threading
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable, TypeVar
 
 import pandas as pd
+import streamlit as st
 from config import (_PARENTESIS,_GRUPO_FINANCIERO_FINAL,
                       _SUFIJOS_CORPORATIVOS,_CONECTORES_MINUSCULA,
                       COL_FECHA_REP,MESES_ES)
+
+_Resultado = TypeVar("_Resultado")
+
+
+@st.cache_resource
+def semaforo_generacion_pdf() -> threading.Semaphore:
+    """Un único turno de generación de PDF por proceso Streamlit."""
+    return threading.Semaphore(1)
+
+
+def ejecutar_con_semaforo(
+    semaforo: threading.Semaphore,
+    funcion: Callable[..., _Resultado],
+    *args,
+    **kwargs,
+) -> _Resultado:
+    adquirido = semaforo.acquire(blocking=False)
+    try:
+        if not adquirido:
+            with st.spinner("Esperando turno para generar el PDF..."):
+                semaforo.acquire()
+                adquirido = True
+        return funcion(*args, **kwargs)
+    finally:
+        if adquirido:
+            semaforo.release()
+
+
+def tocar_archivo_temporal(contenido) -> None:
+    ruta = contenido.path if isinstance(contenido, _ContenidoEnDisco) else Path(contenido)
+    ruta_absoluta = os.path.abspath(os.fspath(ruta))
+    raiz_temporal = os.path.abspath(
+        os.fspath(Path(tempfile.gettempdir()) / "st_uploads")
+    )
+    try:
+        if os.path.commonpath((ruta_absoluta, raiz_temporal)) != raiz_temporal:
+            return
+    except ValueError:
+        return
+    try:
+        os.utime(ruta, None)
+    except (FileNotFoundError, OSError):
+        pass
 
 
 @dataclass(frozen=True)
