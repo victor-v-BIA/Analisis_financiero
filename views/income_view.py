@@ -232,7 +232,7 @@ def _figura_ingresos_egresos(periodos: pd.PeriodIndex, ingresos: pd.Series,
         ))
     fig.add_hline(y=0, line_width=1, line_color="#9CA3AF")
     fig.update_layout(
-        barmode="relative", height=380,
+        barmode="relative", height=330,
         margin=dict(l=90, r=20, t=55, b=55),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
@@ -302,7 +302,7 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
         "section_title": "5. Facturación Neta y Flujo Fiscal",
         "title": "Facturación Neta Mensual",
         "fig": fig_neta,
-        "custom_height": 270,
+        "custom_height": 190,
     })
 
     ingresos_pue = sumar_por_mes(
@@ -362,7 +362,7 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
         "title": ("Flujo Fiscal Mensual" if flujo_completo
                   else "Flujo Neto Mensual"),
         "fig": fig_flujo,
-        "custom_height": 270,
+        "custom_height": 200,
     })
 
 
@@ -974,7 +974,7 @@ def _vista_economica(lado: str, f_ingresos_fac, f_egresos_fac, ejercicios, anios
                         "section_title": "4. Comportamiento de Ingresos",
                         "title": f"{titulo_ingresos_inpc}",
                         "fig": fig_ing,
-                        "custom_height": 300,
+                        "custom_height": 250,
                         "note": nota_poder_adq.strip() if nota_poder_adq and nota_poder_adq.strip() else "",
                     })
     
@@ -1049,7 +1049,7 @@ def _bloque_concentracion(df: pd.DataFrame, etiqueta: str = "Clientes", pagos_ag
                 "type": "image",
                 "title": "Ingresos en el Tiempo",
                 "fig": fig_tiempo,
-                "custom_height": 250
+                
             })
         st.divider()
         st.markdown("**Ingresos facturados**")
@@ -1061,7 +1061,7 @@ def _bloque_concentracion(df: pd.DataFrame, etiqueta: str = "Clientes", pagos_ag
                 "type": "image",
                 "title": "Ingresos Facturados por Año",
                 "fig": fig_ing_fact,
-                "custom_height": 270
+               
             })
 
         st.divider()
@@ -1084,6 +1084,8 @@ def _bloque_concentracion(df: pd.DataFrame, etiqueta: str = "Clientes", pagos_ag
                 "title": "Distribución por Método de Cobro",
                 "fig": fig_pie,
                 "preserve_textfont_size": True,
+                "custom_width": 195,
+                "custom_height": 190,
               
             })
             
@@ -1180,7 +1182,6 @@ def _bloque_concentracion(df: pd.DataFrame, etiqueta: str = "Clientes", pagos_ag
                 "type": "image",
                 "title": "Ingresos Facturados por Año",
                 "fig": fig_ing_fact,
-                "custom_height": 270,
             })
 
         st.divider()
@@ -1244,5 +1245,5 @@ def _bloque_concentracion(df: pd.DataFrame, etiqueta: str = "Clientes", pagos_ag
                 "section_title": "4. Concentración y Riesgo de Dependencia",
                 "title": "Top 10 Clientes de Cada Año",
                 "fig": fig_bump,
-               "custom_height": 290
+                "custom_height": 290,
             })

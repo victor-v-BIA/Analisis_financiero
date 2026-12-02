@@ -234,17 +234,17 @@ def _financial_ratio_cards_table(cards):
 
 def plotly_fig_to_reportlab_image(
     fig,
-    width_pt=500,
+    width_pt=504,
     height_pt=None,
     preserve_textfont_size=False,
     render_width=1000,
     render_height=600,
-    max_height_pt=580,
+    max_height_pt=None,
 ):
     if preserve_textfont_size:
         fig = deepcopy(fig)
 
-        font_scale = 0.55 * 1000 / width_pt
+        font_scale = 0.75 * 1000 / width_pt
         for trace in fig.data:
             if trace.type == "pie" and isinstance(trace.textfont.size, (int, float)):
                 trace.textfont.size *= font_scale
@@ -673,28 +673,23 @@ def _generate_modular_pdf(
                     section_content.append(Paragraph(el["title"], chart_title_style))
                     section_content.append(Spacer(1, 2))
                 
-                # Soportar un alto personalizado (custom_height) para gráficas que requieran más espacio vertical
-                custom_height = el.get("custom_height", None)
+                # Los tamaños personalizados solo afectan a la gráfica que los declara.
+                # Sin ellos, se mantiene la proporción original de la imagen.
+                width_pt = el.get("custom_width", el.get("width_pt", 504))
+                height_pt = el.get("custom_height", el.get("height_pt"))
                 preserve_textfont_size = el.get("preserve_textfont_size", False)
                 render_width = el.get("render_width", 1000)
                 render_height = el.get("render_height", 600)
-                if custom_height:
-                    img = plotly_fig_to_reportlab_image(
-                        fig,
-                        width_pt=el.get("width_pt", 500),
-                        height_pt=custom_height,
-                        preserve_textfont_size=preserve_textfont_size,
-                        render_width=render_width,
-                        render_height=render_height,
-                    )
-                else:
-                    img = plotly_fig_to_reportlab_image(
-                        fig,
-                        width_pt=el.get("width_pt", 485),
-                        preserve_textfont_size=preserve_textfont_size,
-                        render_width=render_width,
-                        render_height=render_height,
-                    )
+                max_height_pt = el.get("max_height_pt")
+                img = plotly_fig_to_reportlab_image(
+                    fig,
+                    width_pt=width_pt,
+                    height_pt=height_pt,
+                    preserve_textfont_size=preserve_textfont_size,
+                    render_width=render_width,
+                    render_height=render_height,
+                    max_height_pt=max_height_pt,
+                )
                     
                 section_content.append(img)
                 

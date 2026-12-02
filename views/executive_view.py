@@ -10,7 +10,7 @@ import pandas as pd
 import plotly.express as px
 from core.api_rates import _obtener_fix, cruzar_fix
 from components.pdf_generator import generate_modular_pdf
-from utils import (_nb, _nombre_abreviado, _limpiar_y_formatear, _mxn, _formatear_mxn)
+from utils import (_nb, _nombre_abreviado, _limpiar_y_formatear, _mxn, _formatear_mxn, _formatear_institucion_rfc)
 from views.financial_ratios_view import _seccion_razones
 
 from core.loader import (_datos_archivo_cache, anios_5_archivos, _anual_ppd_cache,
@@ -1134,10 +1134,7 @@ def _seccion_divisas(f_productos, f_fix=None, anios=None, pdf_elements=None) -> 
         )
         intermediarios_pdf = pd.DataFrame({
             "Institución (RFC)": intermediarios.apply(
-                lambda fila: escape(
-                    f"{fila['Institución']} ({fila['RFC']})"
-                    if fila["RFC"] else str(fila["Institución"])
-                ),
+                lambda fila: escape(_formatear_institucion_rfc(fila)),
                 axis=1,
             ),
             "Operaciones": intermediarios["Operaciones"],
@@ -1169,7 +1166,7 @@ def _seccion_divisas(f_productos, f_fix=None, anios=None, pdf_elements=None) -> 
             "type": "table",
             "title": f"Intermediarios actuales de la empresa — {moneda}",
             "df": intermediarios_pdf,
-            "column_widths_pct": [23, 15, 11, 13, 16, 12, 12, 10, 13],
+            "column_widths_pct": [23, 16, 17, 18, 17, 15, 15, 13, 13],
             "note": nota_divisas,
         })
 

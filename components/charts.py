@@ -13,7 +13,8 @@ import re
 import plotly.express as px
 from utils import (_mxn_2d, _importe_abreviado_2d,
                    _abrev_monto, _nombre_abreviado,
-                   _abrev_signo, _formatear_mxn )
+                   _abrev_signo, _formatear_mxn,
+                   _formatear_institucion_rfc)
 
 from core.finance_logic import (_serie_mensual_por_anio, _ranking_anual)
 from html import escape
@@ -730,7 +731,7 @@ def _fig_poder_adquisitivo(anios_str, idx_emp, idx_inpc):
         name="INPC (Base 100)",
         mode="lines+markers+text",
         text=texto_inpc,
-        textposition="top right",
+        textposition="bottom right",
         textfont=dict(color="#FA4A15", size=11),
         cliponaxis=False,
         line=dict(color="#FA4A15", width=3, shape="spline", smoothing=0.5),
@@ -855,7 +856,10 @@ def _html_tabla_intermediarios(t: pd.DataFrame, moneda: str) -> str:
     cols = ["Institución (RFC)", "Operaciones", f"Volumen ({moneda})", "Volumen (MXN)", "Concentración", "TC facturado", "TC referencia", "Spread cobrado", "Costo sobre referencia"]
     filas = []
     for r in t.itertuples(index=False):
-        nombre = f"{r[1]} ({r[0]})" if r[0] else str(r[1])
+        nombre = _formatear_institucion_rfc({
+            "Institución": r[1],
+            "RFC": r[0],
+        })
         spread = "n/d" if pd.isna(r[8]) else f"{r[8] * 100:+.2f}¢ ({r[9]:+.2f}%)"
         filas.append(f'<tr><td class="sf-nombre" title="{esc(nombre)}">{esc(nombre)}</td><td class="sf-num">{int(r[2])}</td><td class="sf-num">{r[3]:,.2f}</td>'
                      f'<td class="sf-num">{dinero_(r[4])}</td><td class="sf-num">{r[5]:.1f}%</td><td class="sf-num">{r[6]:.4f}</td>'

@@ -313,3 +313,20 @@ def _monto_por_cuota(cuota: float, tasa_m: float, plazo: int) -> float:
     if cuota <= 0 or plazo <= 0:
         return 0.0
     return cuota * plazo if tasa_m <= 0 else cuota * ((1 - (1 + tasa_m) ** -plazo) / tasa_m)
+
+_PATRON_RAZON_SOCIAL = re.compile(
+    r"(?:,\s*|\s+)(?:"
+    r"S\.?\s*A\.?(?:\s*P\.?\s*I\.?|\s*B\.?)?(?:\s+DE\s+C\.?\s*V\.?)?"
+    r"|S\.?\s*DE\s+R\.?\s*L\.?"
+    r"|INSTITUCI[OÓ]N\s+DE\s+BANCA\s+M[UÚ]LTIPLE"
+    r"|GRUPO\s+FINANCIERO"
+    r")(?=$|[\s,.;-]).*$",
+    flags=re.IGNORECASE,
+)
+
+def _formatear_institucion_rfc(fila) -> str:
+    nombre = str(fila.get("Institución") or "").strip()
+    nombre = _PATRON_RAZON_SOCIAL.sub("", nombre).strip(" ,.-").upper()
+    rfc = str(fila.get("RFC") or "").strip().upper()
+    texto = f"{nombre} ({rfc})" if rfc and rfc != "NAN" else nombre
+    return texto

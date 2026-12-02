@@ -334,9 +334,11 @@ def main() -> None:
                         tamano = 0
                     col_archivo.caption(f"{archivo.name} · {tamano:,} bytes")
                     if col_quitar.button(
-                        "Quitar",
+                        "",
+                        icon=":material/delete:",  # o ":material/close:"
                         key=f"quitar_{scope}_{archivo.file_id}",
-                    ):
+                        help="Quitar archivo",
+                        ):
                         conservar = [
                             otro.getvalue()
                             for otro_scope, otro in referencias_cargadas

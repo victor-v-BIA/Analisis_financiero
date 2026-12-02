@@ -429,7 +429,8 @@ def _bloque_egresos(df_prov: pd.DataFrame, nomina_raw: pd.DataFrame, comp_df: pd
             "title": ("Egresos Facturados" if comp_df is not None and nomina_disponible
                       else "Egresos en el Tiempo"),
             "fig": fig_tiempo,
-            "custom_height": 240})
+            "custom_height": 240,
+        })
 
     st.divider()
     st.markdown("**Egresos facturados por año**" )
@@ -446,7 +447,7 @@ def _bloque_egresos(df_prov: pd.DataFrame, nomina_raw: pd.DataFrame, comp_df: pd
             "title": ("Egresos Facturados por año" if comp_df is not None and nomina_disponible
                       else "Egresos Facturados por año"),
             "fig": fig_fact_mes,
-            "custom_height": 270
+            "custom_height": 230,
         })
 
     st.divider()
@@ -509,6 +510,8 @@ def _bloque_egresos(df_prov: pd.DataFrame, nomina_raw: pd.DataFrame, comp_df: pd
             "title": "Nómina vs. Gastos ",
             "fig": fig_nom_gastos,
             "preserve_textfont_size": True,
+            "custom_width": 190,
+            "custom_height": 180
         })
         total_egr_nom = float(res_nom.get("gastos", 0) + res_nom.get("nomina", 0))
         gastos_val = float(res_nom.get("gastos", 0))
@@ -525,7 +528,8 @@ def _bloque_egresos(df_prov: pd.DataFrame, nomina_raw: pd.DataFrame, comp_df: pd
             "type": "table",
             "title": "Resumen — Nómina vs. Gastos",
             "df": df_nom_pdf,
-            "white_background": True
+            "white_background": True,
+            
         })
 
         # 2. Método de Pago de Gastos
@@ -534,7 +538,9 @@ def _bloque_egresos(df_prov: pd.DataFrame, nomina_raw: pd.DataFrame, comp_df: pd
                 "type": "image",
                 "title": "Facturación Recibida Por Método de Pago",
                 "fig": fig_metodo_pago,
-                "preserve_textfont_size": True,})
+                "preserve_textfont_size": True,
+                "custom_width": 190,
+                "custom_height": 180})
             
             pdf_elements.append({
                 "type": "table",
@@ -555,7 +561,9 @@ def _bloque_egresos(df_prov: pd.DataFrame, nomina_raw: pd.DataFrame, comp_df: pd
                     "title": "Método de Pago de Gastos",
                     "fig": fig_metodo_pago,
                     "preserve_textfont_size": True,
-                })
+                    "custom_width": 190,
+                    "custom_height": 180})
+                
                 pue_g = float(res.get("pue", 0))
                 ppd_g = float(res.get("ppd", 0))
                 ppd_pendiente_g = float(res.get("diferencia", 0))
@@ -606,5 +614,5 @@ def _bloque_egresos(df_prov: pd.DataFrame, nomina_raw: pd.DataFrame, comp_df: pd
                 "section_title": "4. Egresos y Riesgo de Dependencia",
                 "title": "Top 10 Proveedores de Cada Año",
                 "fig": fig_bump,
-                "custom_height": 320  # Alto extendido para evitar corte de ejes X
+                "custom_height": 300,
             })
