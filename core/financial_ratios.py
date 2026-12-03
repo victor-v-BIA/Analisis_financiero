@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from core.loader import _leer_excel_seguro
 from utils import _norm
 
 
@@ -172,7 +173,7 @@ def _razones_cache(nombre: str, contenido, version: str) -> pd.DataFrame:
             raise ValueError(f"No se pudo leer el CSV: {detalle}")
     elif extension in {"xlsx", "xls"}:
         try:
-            tabla = pd.read_excel(origen(), dtype=object)
+            tabla = _leer_excel_seguro(origen(), dtype=object)
         except (ImportError, OSError, ValueError) as error:
             raise ValueError(f"No se pudo leer el archivo Excel: {error}") from error
     else:

@@ -20,7 +20,6 @@ import gc
 import hashlib
 import numpy as np
 from pathlib import Path
-from zipfile import ZipFile
 from core.duckdb_engine import (
     column_expression,
     date_expression,
@@ -245,6 +244,53 @@ def _origen_archivo(contenido):
     return io.BytesIO(contenido)
 
 
+def _reiniciar_origen_excel(origen):
+    if isinstance(origen, (str, os.PathLike)):
+        return origen
+    if isinstance(origen, bytes):
+        return io.BytesIO(origen)
+    seek = getattr(origen, "seek", None)
+    if callable(seek):
+        try:
+            seek(0)
+            return origen
+        except (OSError, ValueError):
+            pass
+    getvalue = getattr(origen, "getvalue", None)
+    if callable(getvalue):
+        return io.BytesIO(getvalue())
+    raise ValueError("No se pudo reiniciar el origen del archivo Excel.")
+
+
+def _abrir_excel_seguro(origen):
+    try:
+        return pd.ExcelFile(origen, engine="calamine")
+    except Exception as error_calamine:
+        origen = _reiniciar_origen_excel(origen)
+        try:
+            return pd.ExcelFile(origen)
+        except Exception as error_fallback:
+            raise error_fallback from error_calamine
+
+
+def _leer_excel_seguro(
+    origen, **kwargs
+) -> pd.DataFrame | dict[str, pd.DataFrame]:
+    libro = _abrir_excel_seguro(origen)
+    try:
+        with libro:
+            return pd.read_excel(libro, **kwargs)
+    except Exception as error_calamine:
+        if libro.engine != "calamine":
+            raise
+        origen = _reiniciar_origen_excel(origen)
+        try:
+            with pd.ExcelFile(origen) as libro_fallback:
+                return pd.read_excel(libro_fallback, **kwargs)
+        except Exception as error_fallback:
+            raise error_fallback from error_calamine
+
+
 def _datos_archivo_cache(
     archivo,
 ) -> tuple[str, bytes | _ContenidoEnDisco | tuple[tuple[str, object], ...]]:
@@ -454,11 +500,13 @@ def leer_archivo(
             return n_limpio in objetivos_columnas
         return (n_limpio in COLUMNAS_UTILES) or ("iva" in n_original and "reten" not in n_original)
 
-    def leer_excel_filtrado(bytes_excel, engine: str) -> pd.DataFrame:
-        with pd.ExcelFile(_origen_archivo(bytes_excel), engine=engine) as xls:
-            df_dummy = pd.read_excel(xls, nrows=0)
-            cols_a_leer = [c for c in df_dummy.columns if es_columna_util(c)]
-            return pd.read_excel(xls, usecols=cols_a_leer)
+    def leer_excel_filtrado(bytes_excel) -> pd.DataFrame:
+        origen = _origen_archivo(bytes_excel)
+        df_dummy = _leer_excel_seguro(origen, nrows=0)
+        cols_a_leer = [c for c in df_dummy.columns if es_columna_util(c)]
+        return _leer_excel_seguro(
+            _origen_archivo(bytes_excel), usecols=cols_a_leer
+        )
 
     def leer_csv_filtrado(bytes_csv, encoding: str) -> pd.DataFrame:
         origen = _origen_archivo(bytes_csv)
@@ -495,33 +543,8 @@ def leer_archivo(
         cols_a_leer = [c for c in esquema.names if es_columna_util(c)]
         df = pd.read_parquet(origen, columns=cols_a_leer)
         
-    elif nombre_lower.endswith(".xlsb"):
-        with pd.ExcelFile(_origen_archivo(contenido), engine="pyxlsb") as xls:
-            df_dummy = pd.read_excel(xls, nrows=0)
-            cols_a_leer = [c for c in df_dummy.columns if es_columna_util(c)]
-            df = pd.read_excel(xls, usecols=cols_a_leer)
-            
-    elif nombre_lower.endswith((".xlsx", ".xls")):
-        try:
-            df = leer_excel_filtrado(contenido, "calamine")
-        except ImportError as error_calamine:
-            if not nombre_lower.endswith(".xlsx"):
-                raise ImportError(
-                    "No se pudo cargar python-calamine para leer archivos .xls."
-                ) from error_calamine
-            try:
-                df = leer_excel_filtrado(contenido, "openpyxl")
-            except TypeError as error_openpyxl:
-                if "showZeroes" not in str(error_openpyxl):
-                    raise
-                normalizado = io.BytesIO()
-                with ZipFile(_origen_archivo(contenido)) as origen, ZipFile(normalizado, "w") as destino:
-                    for elemento in origen.infolist():
-                        datos = origen.read(elemento.filename)
-                        if elemento.filename.endswith(".xml"):
-                            datos = datos.replace(b"showZeroes", b"showZeros")
-                        destino.writestr(elemento, datos)
-                df = leer_excel_filtrado(normalizado.getvalue(), "openpyxl")
+    elif nombre_lower.endswith((".xlsx", ".xls", ".xlsb", ".ods")):
+        df = leer_excel_filtrado(contenido)
             
     else:
         for codificacion in ("utf-8-sig", "latin-1"):
@@ -1071,8 +1094,10 @@ def _hojas_crudas(nombre: str, contenido: ContenidoArchivo) -> list[pd.DataFrame
                     continue
             return []
         try:
-            libro = pd.ExcelFile(_origen_archivo(contenido), engine="calamine")
-            return [libro.parse(h, header=None) for h in libro.sheet_names]
+            hojas = _leer_excel_seguro(
+                _origen_archivo(contenido), sheet_name=None, header=None
+            )
+            return list(hojas.values())
         except Exception:
             return pd.read_html(_origen_archivo(contenido), header=None)
     except Exception:
@@ -1414,41 +1439,10 @@ def _leer_columnas_archivo(nombre: str, contenido) -> list[str]:
         import pyarrow.parquet as pq
 
         return list(pq.read_schema(_origen_archivo(contenido)).names)
-    if extension == ".xlsb":
-        with pd.ExcelFile(_origen_archivo(contenido), engine="pyxlsb") as libro:
-            return list(pd.read_excel(libro, nrows=0).columns)
-    if extension in {".xlsx", ".xls"}:
-        try:
-            with pd.ExcelFile(
-                _origen_archivo(contenido), engine="calamine"
-            ) as libro:
-                return list(pd.read_excel(libro, nrows=0).columns)
-        except ImportError as error_calamine:
-            if extension != ".xlsx":
-                raise ImportError(
-                    "No se pudo cargar python-calamine para leer archivos .xls."
-                ) from error_calamine
-            try:
-                with pd.ExcelFile(
-                    _origen_archivo(contenido), engine="openpyxl"
-                ) as libro:
-                    return list(pd.read_excel(libro, nrows=0).columns)
-            except TypeError as error_openpyxl:
-                if "showZeroes" not in str(error_openpyxl):
-                    raise
-                normalizado = io.BytesIO()
-                with (
-                    ZipFile(_origen_archivo(contenido)) as origen,
-                    ZipFile(normalizado, "w") as destino,
-                ):
-                    for elemento in origen.infolist():
-                        datos = origen.read(elemento.filename)
-                        if elemento.filename.endswith(".xml"):
-                            datos = datos.replace(b"showZeroes", b"showZeros")
-                        destino.writestr(elemento, datos)
-                normalizado.seek(0)
-                with pd.ExcelFile(normalizado, engine="openpyxl") as libro:
-                    return list(pd.read_excel(libro, nrows=0).columns)
+    if extension in {".xlsx", ".xls", ".xlsb", ".ods"}:
+        return list(
+            _leer_excel_seguro(_origen_archivo(contenido), nrows=0).columns
+        )
     for codificacion in ("utf-8-sig", "latin-1"):
         try:
             return list(
@@ -3343,8 +3337,9 @@ def _columnas_archivo_clase_sat(nombre: str, contenido: ContenidoArchivo) -> lis
             except UnicodeDecodeError:
                 continue
         raise UnicodeError(f"No se pudo leer el encabezado CSV de «{nombre}».")
-    with pd.ExcelFile(_origen_archivo(contenido)) as libro:
-        return list(pd.read_excel(libro, nrows=0).columns)
+    return list(
+        _leer_excel_seguro(_origen_archivo(contenido), nrows=0).columns
+    )
 
 
 def _unir_columnas_archivos_clase_sat(
@@ -4363,7 +4358,9 @@ _clasificar_base_clase_sat.clear = _clasificar_base_clase_sat_cache.clear
 def _leer_catalogo_sat(ruta: str, firma: int, version: str) -> dict:
     """Hoja `c_ClaveProdServ` (encabezado en la fila 5: `skiprows=4`) -> {'claves': {clave_8: Descripción}, 'archivo': nombre}. `firma` (fecha de modificación del archivo) invalida la
     caché si se reemplaza el catálogo. KeyError si la hoja no trae las columnas esperadas."""
-    df = pd.read_excel(ruta, sheet_name="c_ClaveProdServ", skiprows=4, dtype=str, engine="calamine")
+    df = _leer_excel_seguro(
+        ruta, sheet_name="c_ClaveProdServ", skiprows=4, dtype=str
+    )
     col_clave, col_desc = buscar_columna(df.columns, "c_ClaveProdServ"), buscar_columna(df.columns, "Descripcion")
     if col_clave is None or col_desc is None:
         raise KeyError(f"La hoja c_ClaveProdServ no trae las columnas c_ClaveProdServ y Descripción. Columnas encontradas: {list(df.columns)}")
