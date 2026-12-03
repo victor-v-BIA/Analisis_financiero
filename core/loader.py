@@ -900,7 +900,7 @@ def leer_facturas_egresos(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.
     return df, avisos
 
 def leer_complementos(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.DataFrame, list[str]]:
-    """Complementos de pago: Fecha_Cobro (sin hora) y Cobro Efectivo = Saldo Inicial - Saldo Final."""
+    """Complementos de pago: asigna el Monto MXN cobrado a su Fecha de Pago."""
     avisos: list[str] = []
     etiqueta = f"Complementos de pago ({nombre})"
     esquemas = {**COLS_COMPLEMENTOS, **COL_FECHA_REP}
@@ -935,20 +935,19 @@ def leer_complementos(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.Data
 
     col_fecha = next(iter(COL_FECHA_REP))
     fechas = a_fecha(df[col_fecha])
-    saldo_inicial = a_numero(df["Saldo Inicial"])
-    saldo_final = a_numero(df["Saldo Final"])
-    ilegibles = fechas.isna() | saldo_inicial.isna() | saldo_final.isna()
+    monto_mxn = a_numero(df["Monto MXN"])
+    ilegibles = fechas.isna() | monto_mxn.isna() | ~np.isfinite(monto_mxn)
     if ilegibles.any():
         avisos.append(
-            f"{etiqueta}: {int(ilegibles.sum())} filas con '{col_fecha}' o saldos ilegibles descartadas."
+            f"{etiqueta}: {int(ilegibles.sum())} filas con '{col_fecha}' o 'Monto MXN' ilegibles descartadas."
         )
 
     validas = ~ilegibles
-    cobro_efectivo = (saldo_inicial - saldo_final).round(2)
+    cobro_efectivo = monto_mxn.round(2)
     negativos = cobro_efectivo.loc[validas] < 0
     if negativos.any():
-        avisos.append(f"{etiqueta}: {negativos.sum()} filas con Saldo Final mayor al Saldo Inicial "
-                      f"(cobro negativo de ${cobro_efectivo.loc[validas].loc[negativos].sum():,.2f}); se conservan.")
+        avisos.append(f"{etiqueta}: {negativos.sum()} filas con Monto MXN negativo "
+                      f"(${cobro_efectivo.loc[validas].loc[negativos].sum():,.2f}); se conservan.")
 
     col_uuid_dr = buscar_columna(df.columns, "UUID DR")
     col_forma = buscar_columna(df.columns, "Forma de Pago")
@@ -971,8 +970,7 @@ def leer_complementos(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.Data
             else pd.Series("", index=indice_salida, dtype="object")
         ),
         "Fecha_Cobro": fechas.loc[validas],
-        "Saldo_Inicial": saldo_inicial.loc[validas],
-        "Saldo_Final": saldo_final.loc[validas],
+        "Monto_MXN": cobro_efectivo.loc[validas],
         "Cobro_Efectivo": cobro_efectivo.loc[validas],
         "UUID_DR": uuid_dr.astype(str).str.strip().str.upper(),
         "Forma_Pago": forma_pago,
@@ -982,7 +980,7 @@ def leer_complementos(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.Data
         f"{salida['UUID'].nunique()} complementos únicos (fecha que rige: {col_fecha})."
     )
     salida = salida.sort_values("Fecha_Cobro", kind="stable").reset_index(drop=True)
-    del df, fechas, saldo_inicial, saldo_final, cobro_efectivo, ilegibles
+    del df, fechas, monto_mxn, cobro_efectivo, ilegibles
     del validas, negativos, uuid_dr, forma_pago
     gc.collect()
     _liberar_memoria_arrow()

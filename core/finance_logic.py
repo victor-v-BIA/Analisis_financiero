@@ -33,8 +33,9 @@ from core.duckdb_engine import (
 def resumen_mensual(facturas: pd.DataFrame, complementos: pd.DataFrame, ejercicios: list[int]) -> pd.DataFrame:
     """Una fila por mes de cada ejercicio seleccionado (los 12 meses de cada año, en orden cronológico).
 
-    Facturado_* = devengado por fecha de factura (solo Tipo Documento 'Factura', sin NCR). Cobrado_PPD = Cobro
-    Efectivo del REP agrupado por Fecha_Cobro (Fecha de Pago; ya definida al leer cada archivo). Cobrado_Total = PUE (se asume cobrado al facturar) + Cobrado_PPD.
+    Facturado_* = devengado por fecha de factura (solo Tipo Documento 'Factura', sin NCR). Cobrado_PPD = la suma
+    de Monto MXN de los complementos agrupada por Fecha_Cobro (Fecha de Pago), sin cruzar UUID con facturas. Cobrado_Total = PUE
+    (se asume cobrado al facturar) + Cobrado_PPD.
     NCR_* = Notas de Crédito por fecha de emisión. Ingreso_Neto = Cobrado_Total - NCR_Total.
     """
     meses = pd.PeriodIndex([f"{a}-{m:02d}" for a in sorted(ejercicios) for m in range(1, 13)], freq="M")
@@ -125,11 +126,11 @@ def resumen_egresos(pue, ppd, complementos, nomina) -> dict:
 
 
 def matriz_anual(res: pd.DataFrame, ncr_anual: pd.DataFrame) -> pd.DataFrame:
-    """Una fila por año con los mismos rubros de los KPI (Flujo de Efectivo) a partir del resumen mensual.
+    """Una fila por año con los rubros de flujo de efectivo, sumando los cobros mensuales por su año de pago.
 
     `ncr_anual` (salida de `ncr_por_año`) se reindexa sobre los años de la matriz con `fill_value=0`: un año sin
     Notas de Crédito debe quedar en 0 real, no perderse por no calzar con el índice. Las Notas de Crédito se muestran
-    únicamente con su total (sin desglose PUE / PPD).
+    únicamente con su total (sin desglose PUE / PPD). Los complementos no se reasignan al año de la factura relacionada.
     """
     cols = ["Facturado_Total", "Facturado_PUE", "Facturado_PPD", "Cobrado_Total", "Cobrado_PPD"]
     a = res[cols].groupby(pd.PeriodIndex(res.index, freq="M").year).sum()

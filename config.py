@@ -42,8 +42,7 @@ COLS_FACTURAS = {
 }
 COLS_COMPLEMENTOS = {
     "UUID": [],
-    "Saldo Inicial": [],
-    "Saldo Final": [],
+    "Monto MXN": [],
 }
 # La fecha que rige el cruce (se mapea a Fecha_Cobro) es la fecha de pago real de cada complemento (Flujo de Efectivo).
 # "Fecha Pago" (sin "de") es la nomenclatura real de los Complementos de Egresos -distinta a "Fecha de Pago"
@@ -320,8 +319,7 @@ CSS_VISTA_ECONOMICA = """
 REP_VACIO = pd.DataFrame({
     "UUID": pd.Series(dtype=str), "RFC_Emisor": pd.Series(dtype=str),
     "Fecha_Cobro": pd.Series(dtype="datetime64[ns]"),
-    "Saldo_Inicial": pd.Series(dtype=float), "Saldo_Final": pd.Series(dtype=float),
-    "Cobro_Efectivo": pd.Series(dtype=float),
+    "Monto_MXN": pd.Series(dtype=float), "Cobro_Efectivo": pd.Series(dtype=float),
 })
 
 

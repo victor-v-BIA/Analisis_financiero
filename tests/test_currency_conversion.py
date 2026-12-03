@@ -13,6 +13,8 @@ from core.finance_logic import (
     facturas_a_mxn,
     excluir_cfdis_divisas,
     excluir_cfdis_divisas_emitidos,
+    matriz_anual,
+    resumen_mensual,
 )
 from core.loader import (
     _anios_analisis_cache,
@@ -255,12 +257,12 @@ class CurrencyConversionTests(unittest.TestCase):
 
     def test_complement_reader_preserves_values_and_filters_with_reduced_intermediates(self):
         source = (
-            b"UUID,Saldo Inicial,Saldo Final,Fecha de Pago,Estatus,RFC Emisor,"
+            b"UUID,Monto MXN,Fecha de Pago,Estatus,RFC Emisor,"
             b"Documento Relacionado,Forma de Pago\n"
-            b"P1,100,0,2025-02-01,Activo,AAA010101AAA,ref-1,03\n"
-            b"P2,50,75,2025-01-01,Vigente,BBB010101BBB,ref-2,01\n"
-            b"P3,200,0,2025-03-01,Cancelado,CCC010101CCC,ref-3,03\n"
-            b"P4,broken,0,2025-04-01,Activo,DDD010101DDD,ref-4,03\n"
+            b"P1,100.126,2025-02-01,Activo,AAA010101AAA,ref-1,03\n"
+            b"P2,-25.125,2025-01-01,Vigente,BBB010101BBB,ref-2,01\n"
+            b"P3,200,2025-03-01,Cancelado,CCC010101CCC,ref-3,03\n"
+            b"P4,broken,2025-04-01,Activo,DDD010101DDD,ref-4,03\n"
         )
 
         resultado, avisos = leer_complementos("complementos.csv", source)
@@ -268,15 +270,40 @@ class CurrencyConversionTests(unittest.TestCase):
         self.assertEqual(
             resultado.columns.tolist(),
             [
-                "UUID", "RFC_Emisor", "Fecha_Cobro", "Saldo_Inicial",
-                "Saldo_Final", "Cobro_Efectivo", "UUID_DR", "Forma_Pago",
+                "UUID", "RFC_Emisor", "Fecha_Cobro", "Monto_MXN",
+                "Cobro_Efectivo", "UUID_DR", "Forma_Pago",
             ],
         )
         self.assertEqual(resultado["UUID"].tolist(), ["P2", "P1"])
-        self.assertEqual(resultado["Cobro_Efectivo"].tolist(), [-25.0, 100.0])
+        self.assertEqual(resultado["Monto_MXN"].tolist(), [-25.12, 100.13])
+        self.assertEqual(resultado["Cobro_Efectivo"].tolist(), [-25.12, 100.13])
         self.assertEqual(resultado["UUID_DR"].tolist(), ["REF-2", "REF-1"])
         self.assertTrue(any("1 filas descartadas por Estatus" in aviso for aviso in avisos))
-        self.assertTrue(any("1 filas con" in aviso for aviso in avisos))
+        self.assertTrue(any("1 filas con" in aviso and "Monto MXN" in aviso for aviso in avisos))
+
+    def test_income_complement_annual_breakdown_uses_payment_year_without_invoice_uuid_match(self):
+        complements = pd.DataFrame({
+            "Fecha_Cobro": pd.to_datetime(["2025-01-01", "2025-12-31", "2026-01-01"]),
+            "Cobro_Efectivo": [10.25, -2.0, 4.0],
+            "UUID_DR": ["NOT-LOADED", "ALSO-NOT-LOADED", "OTHER"],
+        })
+        invoices = pd.DataFrame({
+            "Es_NCR": [False],
+            "Fecha": pd.to_datetime(["2024-12-31"]),
+            "Metodo_Pago": ["PPD"],
+            "Total": [50.0],
+        })
+
+        monthly = resumen_mensual(invoices, complements, [2025, 2026])
+        annual = matriz_anual(
+            monthly,
+            pd.DataFrame(columns=["NCR_Total", "NCR_PUE", "NCR_PPD"]),
+        )
+
+        self.assertEqual(monthly.loc["2025-01", "Cobrado_PPD"], 10.25)
+        self.assertEqual(monthly.loc["2025-12", "Cobrado_PPD"], -2.0)
+        self.assertEqual(annual.loc["2025", "Complementos de Pago Emitidos"], 8.25)
+        self.assertEqual(annual.loc["2026", "Complementos de Pago Emitidos"], 4.0)
 
     def test_columnas_archivo_parquet_reads_schema_without_loading_rows(self):
         source = pd.DataFrame({
@@ -734,8 +761,8 @@ class CurrencyConversionTests(unittest.TestCase):
             b"2025-01-15,CUSTOMER1,Cliente Uno,Activo,Factura\n"
         )
         complement = (
-            b"UUID,Saldo Inicial,Saldo Final,Fecha de Pago\n"
-            b"PAY1,2000,0,2025-02-01\n"
+            b"UUID,Monto MXN,Fecha de Pago\n"
+            b"PAY1,2000,2025-02-01\n"
         )
         args = ("clientes", ("emitidos.csv", invalid_invoice),
                 ("complementos.csv", complement), (2025,), "cache-test")

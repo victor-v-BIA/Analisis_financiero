@@ -508,9 +508,9 @@ def modulo_ingresos(file_ingresos_facturas, file_ingresos_pago, anios_5=None,
             k[1].metric("Complementos de Pago Emitidos", dinero(cobr_ppd) if complementos_disponibles else "$0",
                         f"{n_reps} complementos de pago" if complementos_disponibles else "Base PAGO no disponible",
                         delta_color="off", delta_arrow="off",
-                        help=f"Cobro Efectivo (Saldo Inicial - Saldo Final) de los Complementos de Pago Emitidos cuya {NOMBRE_FECHA} "
-                             f"cae en los ejercicios seleccionados. Se cuentan complementos únicos (UUID): un complemento puede pagar "
-                             f"varias facturas.")
+                        help=f"Suma del Monto MXN de los complementos cuya {NOMBRE_FECHA} cae en los ejercicios seleccionados. "
+                             f"El importe se asigna por fecha de pago, sin requerir que exista la factura relacionada entre las "
+                             f"facturas cargadas. El conteo corresponde a UUID únicos.")
             k[2].metric("Saldo PPD por Cobrar", saldo_ppd_macro,
                         help="Macro-cálculo: Total Facturado menos el Total Cobrado vía Complementos de Pago Emitidos.")
             k[3].metric("% Cobranza PPD",
