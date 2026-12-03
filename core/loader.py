@@ -989,15 +989,23 @@ def leer_complementos(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.Data
     return salida, avisos
 
 def preparar_complementos_egresos(df_rep: pd.DataFrame, col_monto: str, col_fecha: str) -> pd.DataFrame:
-    """Complementos de Egresos (Base PAGO) con 'Monto_Num' (Monto MXN limpio, ya en MXN), 'Año' y 'Mes'
-    de su PROPIA columna de fecha (Fecha Pago), con `a_fecha()`
-    (DD/MM/YYYY o ISO). Es el cálculo ÚNICO de complementos anuales de Egresos: lo usan `modulo_egresos()` y la
-    primera sección del Dashboard Ejecutivo, para que sus importes nunca diverjan."""
+    """Prepara complementos recibidos con monto MXN y periodo de su propia fecha de pago.
+
+    Solo conserva registros activos/vigentes con fecha y monto legibles; los importes quedan redondeados
+    a centavos y se mantienen negativos cuando corresponda.
+    """
     df_rep = df_rep.copy()
-    df_rep["Monto_Num"] = pd.to_numeric(
-        df_rep[col_monto].astype(str).str.replace("$", "", regex=False).str.replace(",", "", regex=False),
-        errors="coerce").fillna(0)
+    col_estatus = buscar_columna(df_rep.columns, "Estatus")
+    if col_estatus is not None:
+        estatus = df_rep[col_estatus].astype(str).str.strip().str.upper()
+        df_rep = df_rep.loc[estatus.isin(["ACTIVO", "VIGENTE"])].copy()
+
+    montos = a_numero(df_rep[col_monto])
     fechas = a_fecha(df_rep[col_fecha])
+    validos = fechas.notna() & montos.notna() & np.isfinite(montos)
+    df_rep = df_rep.loc[validos].copy()
+    fechas = fechas.loc[validos]
+    df_rep["Monto_Num"] = montos.loc[validos].round(2)
     df_rep["Año"] = fechas.dt.year
     df_rep["Mes"] = fechas.dt.to_period("M")
     return df_rep

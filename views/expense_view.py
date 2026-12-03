@@ -22,7 +22,7 @@ from config import (CODIGO_VERSION, COLUMNAS_FACTURAS_EGR_REQUERIDAS,
 
 from core.finance_logic import (facturas_a_mxn,resumen_egresos,ncr_por_año_egresos,diferencia_ppd,
                                 matriz_anual_egresos,_preparar_concentracion,_resumen_nomina_gastos,
-                                excluir_cfdis_divisas,excluir_complementos_de_cfdis,_es_nomina_ingresos)
+                                excluir_cfdis_divisas,_es_nomina_ingresos)
 
 from components.charts import (_fig_egresos_tiempo,_fig_lineas_por_anio,_fig_pie_nomina_gastos,
                                _html_resumen_nomina_gastos,_fig_pie_metodo_pago,
@@ -123,17 +123,7 @@ def modulo_egresos(file_egresos_facturas, file_egresos_pago, file_nomina, anios_
             st.error(f" Faltan columnas en la {etiqueta_base}: {faltantes}")
             st.stop()
 
-        col_est_rep = buscar_columna(df_rep.columns, "Estatus")
-        if col_est_rep is not None:
-            df_rep = df_rep[df_rep[col_est_rep].astype(str).str.strip().str.upper().isin(["ACTIVO", "VIGENTE"])]
         df_rep = preparar_complementos_egresos(df_rep, col_monto, col_fecha)
-        if uuids_divisas:
-            df_rep, complementos_excluidos = excluir_complementos_de_cfdis(df_rep, uuids_divisas)
-            if complementos_excluidos is None:
-                st.warning("No se pudieron excluir complementos de las facturas de divisas: la Base de PAGO no "
-                           "incluye UUID DR o Documento Relacionado.")
-            elif complementos_excluidos:
-                st.caption(f"Se excluyeron {complementos_excluidos} complemento(s) relacionado(s) con los CFDI de divisas.")
 
         df_rep_f = df_rep[df_rep["Año"].isin(ejercicios)]
         total_rep = float(df_rep_f["Monto_Num"].sum())
