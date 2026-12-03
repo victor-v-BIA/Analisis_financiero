@@ -1288,8 +1288,7 @@ def _cargar_bases_economicas(lado: str) -> dict:
 
         if fuentes_api:
             st.caption(
-                f"{' e '.join(fuentes_api)} obtenidos en línea desde la API del INEGI (BIE-BISE). "
-                "Si cargas un archivo manual, sustituirá los datos correspondientes.")
+                f"{' e '.join(fuentes_api)} obtenidos desde la API del INEGI (BIE-BISE). ")
     else:
         if "inpp" not in series:
             from core.api_inegi import obtener_inpp_nacional

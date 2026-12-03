@@ -1166,7 +1166,7 @@ def _seccion_divisas(f_productos, f_fix=None, anios=None, pdf_elements=None) -> 
             "type": "table",
             "title": f"Intermediarios actuales de la empresa — {moneda}",
             "df": intermediarios_pdf,
-            "column_widths_pct": [23, 16, 17, 18, 17, 15, 15, 13, 13],
+            "column_widths_pct": [22, 18, 16, 18, 20, 15, 15, 14, 16],
             "note": nota_divisas,
         })
 

@@ -447,7 +447,7 @@ def _bloque_egresos(df_prov: pd.DataFrame, nomina_raw: pd.DataFrame, comp_df: pd
             "title": ("Egresos Facturados por año" if comp_df is not None and nomina_disponible
                       else "Egresos Facturados por año"),
             "fig": fig_fact_mes,
-            "custom_height": 230,
+            "custom_height": 190,
         })
 
     st.divider()
@@ -510,8 +510,8 @@ def _bloque_egresos(df_prov: pd.DataFrame, nomina_raw: pd.DataFrame, comp_df: pd
             "title": "Nómina vs. Gastos ",
             "fig": fig_nom_gastos,
             "preserve_textfont_size": True,
-            "custom_width": 190,
-            "custom_height": 180
+            "custom_width": 170,
+            "custom_height": 170
         })
         total_egr_nom = float(res_nom.get("gastos", 0) + res_nom.get("nomina", 0))
         gastos_val = float(res_nom.get("gastos", 0))
@@ -539,8 +539,8 @@ def _bloque_egresos(df_prov: pd.DataFrame, nomina_raw: pd.DataFrame, comp_df: pd
                 "title": "Facturación Recibida Por Método de Pago",
                 "fig": fig_metodo_pago,
                 "preserve_textfont_size": True,
-                "custom_width": 190,
-                "custom_height": 180})
+                "custom_width": 170,
+                "custom_height": 170})
             
             pdf_elements.append({
                 "type": "table",
@@ -561,8 +561,8 @@ def _bloque_egresos(df_prov: pd.DataFrame, nomina_raw: pd.DataFrame, comp_df: pd
                     "title": "Método de Pago de Gastos",
                     "fig": fig_metodo_pago,
                     "preserve_textfont_size": True,
-                    "custom_width": 190,
-                    "custom_height": 180})
+                    "custom_width": 170,
+                    "custom_height": 170})
                 
                 pue_g = float(res.get("pue", 0))
                 ppd_g = float(res.get("ppd", 0))
@@ -614,5 +614,5 @@ def _bloque_egresos(df_prov: pd.DataFrame, nomina_raw: pd.DataFrame, comp_df: pd
                 "section_title": "4. Egresos y Riesgo de Dependencia",
                 "title": "Top 10 Proveedores de Cada Año",
                 "fig": fig_bump,
-                "custom_height": 300,
+                "custom_height": 240,
             })
