@@ -74,7 +74,7 @@ def modulo_egresos(file_egresos_facturas, file_egresos_pago, file_nomina, anios_
             st.error(f"'{file_egresos_productos.name}' no tiene la estructura esperada para detectar compras "
                      f"de divisas. {e}")
             st.stop()
-        st.info(
+        st.caption(
             f"Filtro de divisas: {estadisticas_divisas['coincidencias']} concepto(s) de 841216 "
             f"se localizaron de forma exacta con CFDI por RFC, fecha e importe. "
         )
@@ -133,7 +133,7 @@ def modulo_egresos(file_egresos_facturas, file_egresos_pago, file_nomina, anios_
                 st.warning("No se pudieron excluir complementos de las facturas de divisas: la Base de PAGO no "
                            "incluye UUID DR o Documento Relacionado.")
             elif complementos_excluidos:
-                st.info(f"Se excluyeron {complementos_excluidos} complemento(s) relacionado(s) con los CFDI de divisas.")
+                st.caption(f"Se excluyeron {complementos_excluidos} complemento(s) relacionado(s) con los CFDI de divisas.")
 
         df_rep_f = df_rep[df_rep["Año"].isin(ejercicios)]
         total_rep = float(df_rep_f["Monto_Num"].sum())

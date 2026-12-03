@@ -285,9 +285,9 @@ PALETA_BUMP = ["#60A5FA",
 
 PALETA_BUMP_INGRESOS = [
     "#1E3A8A",  # Azul marino muy oscuro (Base fuerte)
-    "#1D4ED8",  # Azul rey profundo
+    "#5A70AC",  # Azul rey profundo
     "#2563EB",  # Azul vivo principal
-    "#3B82F6",  # Azul claro brillante
+    "#2E7DFCBE",  # Azul claro brillante
     "#60A5FA",  # Azul cielo intermedio
     "#93C5FD",  # Azul cielo suave
     "#38BDF8",  # Azul cian / celeste vibrante

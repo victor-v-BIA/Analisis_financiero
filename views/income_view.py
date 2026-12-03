@@ -269,7 +269,7 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
     rfc_divisas = fac_egr["RFC_Emisor"].fillna("").astype(str).str.strip().str.upper().eq("BMI9704113PA")
     n_divisas = int(rfc_divisas.sum())
     if n_divisas:
-        st.info(f"{n_divisas} factura(s) recibida(s) del RFC BMI9704113PA se excluyeron de ambas gráficas.")
+        st.caption(f"*{n_divisas} factura(s) recibida(s) del RFC BMI9704113PA se excluyeron de ambas gráficas.")
         fac_egr = fac_egr[~rfc_divisas]
     fac_egr, n_sin_tc = facturas_a_mxn(fac_egr)
     if n_sin_tc:
@@ -380,7 +380,7 @@ def _limpiar_y_formatear(val, prefijo="", sufijo=""):
 def modulo_ingresos(file_ingresos_facturas, file_ingresos_pago, anios_5=None,
                     file_egresos_facturas=None, file_egresos_pago=None, file_nomina=None,
                     file_ingresos_productos=None) -> None:
-    st.title("Facturación Emitida e Ingresos Corporativos")
+    st.title("Facturación Emitida e Ingresos")
 
     if file_ingresos_facturas is None:
         st.info("Falta el archivo de Facturación Emitida")
@@ -706,8 +706,8 @@ def _vista_economica(lado: str, f_ingresos_fac, f_egresos_fac, ejercicios, anios
                     f"«{file_ingresos_productos.name}»: {exc}"
                 )
                 return
-            st.info(
-                f"Filtro de divisas: se excluyeron "
+            st.caption(
+                f"*Filtro de divisas: se excluyeron "
                 f"{estadisticas_divisas['facturas_excluidas']:,} factura(s) emitida(s) "
                 f"asociada(s) a {estadisticas_divisas['partidas']:,} partida(s) 841216."
             )
@@ -792,6 +792,7 @@ def _vista_economica(lado: str, f_ingresos_fac, f_egresos_fac, ejercicios, anios
             else ("inpp", gas, "#991B1B", "Gastos Operativos (Base 100)")
         )
         titulo_ref = "ITAEE" if ingresos else "INPP"
+        titulo_base100 = st.empty()
         anios_base100 = seleccionar_anios_grafica(
             f"eco_{lado}_anios_base100", "Años a mostrar"
         )
@@ -824,13 +825,13 @@ def _vista_economica(lado: str, f_ingresos_fac, f_egresos_fac, ejercicios, anios
         base = _anio_base(anios_base100, empresa_base100, serie) if serie else None
         sufijo_estado = f" · {estado_nombre}" if estado_nombre else ""
         if serie is None:
-            st.markdown(f"**{'Ingresos' if ingresos else 'Gastos'} vs {titulo_ref}{sufijo_estado} (Base 100 = Año Base)**")
+            titulo_base100.markdown(f"**{'Ingresos' if ingresos else 'Gastos'} vs {titulo_ref}{sufijo_estado} (Base 100 = Año Base)**")
             st.info(MENSAJE_CARGA_ECONOMICA)
         elif base is None or len(anios_base100) < 2:
-            st.markdown(f"**{'Ingresos' if ingresos else 'Gastos'} vs {titulo_ref}{sufijo_estado} (Base 100 = Año Base)**")
+            titulo_base100.markdown(f"**{'Ingresos' if ingresos else 'Gastos'} vs {titulo_ref}{sufijo_estado} (Base 100 = Año Base)**")
             st.info("Selecciona dos o más ejercicios que existan en la base cargada para calcular el índice Base 100.")
         else:
-            st.markdown(f"**{'Ingresos' if ingresos else 'Gastos'} vs {titulo_ref}{sufijo_estado} (Base 100 = {base})**")
+            titulo_base100.markdown(f"**{'Ingresos' if ingresos else 'Gastos'} vs {titulo_ref}{sufijo_estado} (Base 100 = {base})**")
             idx_emp = [(v / empresa_base100[anios_base100.index(base)] * 100) if a >= base else float("nan")
                        for a, v in zip(anios_base100, empresa_base100)]
             idx_ext = [v if a >= base else float("nan")
@@ -909,8 +910,9 @@ def _vista_economica(lado: str, f_ingresos_fac, f_egresos_fac, ejercicios, anios
 
      
     if ingresos:
-        titulo_ingresos_inpc = "Ingresos (Base 100) vs. INPC (Base 100) - Nivel Nacional"
         with st.container(border=True):
+            titulo_ingresos_inpc = "Ingresos (Base 100) vs. INPC (Base 100) - Nivel Nacional"
+            titulo_inpc = st.empty()
             series_inpc = ext.get("inpc")
             anios_poder_adquisitivo = seleccionar_anios_grafica(
                 f"eco_{lado}_anios_poder_adquisitivo", "Años a mostrar"
@@ -918,10 +920,10 @@ def _vista_economica(lado: str, f_ingresos_fac, f_egresos_fac, ejercicios, anios
             informar_anios_excluidos(anios_poder_adquisitivo)
 
             if not series_inpc:
-                st.markdown(f"**{titulo_ingresos_inpc}**")
+                titulo_inpc.markdown(f"**{titulo_ingresos_inpc}**")
                 st.info("No se dispone de datos del INPC para generar el comparativo.")
             elif not anios_poder_adquisitivo:
-                st.markdown(f"**{titulo_ingresos_inpc}**")
+                titulo_inpc.markdown(f"**{titulo_ingresos_inpc}**")
                 st.info("Selecciona al menos un año para mostrar esta gráfica.")
             else:
                 if len(series_inpc) > 1:
@@ -938,13 +940,13 @@ def _vista_economica(lado: str, f_ingresos_fac, f_egresos_fac, ejercicios, anios
                 base_inpc = _anio_base(anios_poder_adquisitivo, ing_pa, serie_inpc)
 
                 if base_inpc is None or len(anios_poder_adquisitivo) < 2:
-                    st.markdown(f"**{titulo_ingresos_inpc}**")
+                    titulo_inpc.markdown(f"**{titulo_ingresos_inpc}**")
                     st.info(
                         "Selecciona dos o más ejercicios con información de Ingresos e INPC "
                         "para calcular el índice Base 100."
                     )
                 else:
-                    st.markdown(
+                    titulo_inpc.markdown(
                         f"**{titulo_ingresos_inpc} (Base 100 = {base_inpc})**"
                     )
                     anios_pa_str = [str(anio) for anio in anios_poder_adquisitivo]

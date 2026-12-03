@@ -222,7 +222,7 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
             st.stop()
         if a_productos is not None:
             divisas = balance["divisas"]
-            st.info(
+            st.caption(
                 f"Filtro de divisas: {divisas['coincidencias']} concepto(s) 841216 coincidieron exactamente "
                 f"con CFDI por RFC, fecha e importe; se excluyeron {divisas['cfdis_excluidos']} CFDI."
             )
@@ -230,7 +230,7 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
                 st.warning("No se pudieron excluir pagos relacionados con CFDI de divisas: la Base de PAGO no "
                            "incluye UUID DR o Documento Relacionado.")
             elif divisas["complementos_excluidos"]:
-                st.info(f"Se excluyeron {divisas['complementos_excluidos']} pago(s) relacionado(s) con CFDI de divisas.")
+                st.caption(f"*Se excluyeron {divisas['complementos_excluidos']} pago(s) relacionado(s) con CFDI de divisas.")
     nombre_cobros, nombre_pagos = "Cobros", "Pagos considerados"
 
     if not balance["disponible"]:
