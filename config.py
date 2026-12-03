@@ -274,7 +274,7 @@ ETIQUETA_SELECTOR_SERIE = "Selecciona el sector / serie a comparar:"
 # PALETA DE COLORES PARA GRAFICAS DE TOP 10
 PALETA_BUMP = ["#60A5FA",
                "#34D399", 
-               "#FBBF24",
+               "#862E2E",
                "#F87171", 
                "#A78BFA", 
                "#22D3EE", 
@@ -284,16 +284,17 @@ PALETA_BUMP = ["#60A5FA",
                "#94A3B8"]
 
 PALETA_BUMP_INGRESOS = [
-    "#1E3A8A",  # Azul marino muy oscuro (Base fuerte)
-    "#5A70AC",  # Azul rey profundo
-    "#2563EB",  # Azul vivo principal
-    "#2E7DFCBE",  # Azul claro brillante
-    "#60A5FA",  # Azul cielo intermedio
-    "#93C5FD",  # Azul cielo suave
-    "#38BDF8",  # Azul cian / celeste vibrante
-    "#0284C7",  # Azul océano profundo
-    "#0EA5E9",  # Azul turquesa claro
-    "#BFDBFE"   # Azul pastel muy claro (para el último nivel)
+    "#1E3A8A",  # 0. Azul marino muy oscuro (Base fija)
+    "#5885B8",  # 1. Azul medianoche (más oscuro y profundo que el base)
+    "#2563EB",  # 2. Azul rey vivo (azul puro y saturado)
+    "#60A5FA",  # 3. Azul cielo medio (claro, pero con buen contraste sobre blanco)
+    "#466BE5",  # 4. Azul índigo (con matiz ligeramente violáceo)
+    "#818CF8",  # 5. Azul bígaro (índigo luminoso, muy distinto al celeste)
+    "#0284C7",  # 6. Azul océano (azul medio con toque cian)
+    "#38BDF8",  # 7. Azul celeste vibrante (brillante y saturado)
+    "#0E7490",  # 8. Azul petróleo (oscuro hacia el cian)
+    "#06B6D4",  # 9. Azul cian / turquesa (el más cercano al aguamarina)
+    "#4B6584",  # 10. Azul acero / pizarra (desaturado, rompe la monotonía)
 ]
 AYUDA_TOP10_ANUAL = ("Cada año muestra sus diez principales empresas. La leyenda puede incluir más de diez porque los integrantes cambian entre ejercicios.")
 
