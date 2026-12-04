@@ -116,7 +116,8 @@ def _grafica_plazos_comparativa(ing: pd.DataFrame, egr: pd.DataFrame, anual: boo
 
 
 def _grafica_diferencia_cobros_pagos(periodos, cobros, pagos, diferencia, nombre_cobros: str = "Cobros",
-                                     nombre_pagos: str = "Pagos considerados") -> go.Figure:
+                                     nombre_pagos: str = "Pagos considerados",
+                                     cobertura: list[str] | None = None) -> go.Figure:
     """UNA barra por periodo con la diferencia Cobros − Pagos considerados (Pagos = proveedores + nómina). Verde si es
     positiva, rojo si es negativa y gris si es cero (a dos decimales); un periodo sin registros (NaN) no tiene barra.
     Línea de referencia en cero y etiqueta abreviada con dos decimales ("1.25 M", "325.40 mil") FUERA de la barra, con
@@ -125,13 +126,18 @@ def _grafica_diferencia_cobros_pagos(periodos, cobros, pagos, diferencia, nombre
     dif = [float("nan") if d is None or pd.isna(d) else float(d) for d in diferencia]   # exactas: su suma = el año
     colores = [COLOR_DIF_CERO if (not pd.isna(d) and round(d, 2) == 0) else COLOR_DIF_POSITIVA if (not pd.isna(d) and d > 0)
                else COLOR_DIF_NEGATIVA for d in dif]
-    custom = [[str(p), _mxn_2d(c), _mxn_2d(pg), _mxn_2d(d)] for p, c, pg, d in zip(periodos, cobros, pagos, dif)]
+    estados = cobertura or ["No especificada"] * len(periodos)
+    custom = [
+        [str(p), _mxn_2d(c), _mxn_2d(pg), _mxn_2d(d), estado]
+        for p, c, pg, d, estado in zip(periodos, cobros, pagos, dif, estados)
+    ]
     fig = go.Figure(go.Bar(
         x=list(periodos), y=dif, marker_color=colores, name="Diferencia entre cobros y pagos",
         text=[_importe_abreviado_2d(d) for d in dif], textposition="outside", textangle=0, textfont_size=11,
         cliponaxis=False, customdata=custom,
         hovertemplate=(f"Periodo: %{{customdata[0]}}<br>{nombre_cobros}: %{{customdata[1]}}<br>{nombre_pagos}: "
-                       "%{customdata[2]}<br>Diferencia: %{customdata[3]}<extra></extra>")))
+                       "%{customdata[2]}<br>Diferencia: %{customdata[3]}<br>Cobertura: "
+                       "%{customdata[4]}<extra></extra>")))
     fig.add_hline(y=0, line_width=1.5, line_color="#555555")
     validos = [d for d in dif if not pd.isna(d)]
     if validos:   # holgura para que la etiqueta (sobre la barra positiva o bajo la negativa) nunca quede recortada
@@ -163,10 +169,24 @@ def _grafica_ciclos_lineas(series_anio: dict, anios: list[int], metricas: list[s
         
         for j, metrica in enumerate(metricas_sel):
             dash, simbolo = estilos[metrica]
+            valores = series_anio[metrica][anio].reindex(range(1, 13))
+            estados_parciales = series_anio.get(
+                f"Parcial_{metrica}", series_anio.get("Parcial")
+            )
+            parcial = (
+                estados_parciales[anio].reindex(range(1, 13))
+                if estados_parciales is not None
+                else pd.Series(False, index=range(1, 13))
+            )
+            simbolos = [
+                f"{simbolo}-open" if not pd.isna(incompleto) and bool(incompleto)
+                else simbolo
+                for incompleto in parcial
+            ]
             fig.add_trace(go.Scatter(
                 x=MESES_ES,
                 y=[None if pd.isna(x) or float(x) == 0 else float(x)
-                   for x in series_anio[metrica][anio]],
+                   for x in valores],
                 name=str(anio), legendgroup=str(anio), showlegend=(j == 0),
                 mode="lines+markers", connectgaps=True,
                 line=dict(
@@ -176,10 +196,23 @@ def _grafica_ciclos_lineas(series_anio: dict, anios: list[int], metricas: list[s
                     shape="spline",     # Transforma las líneas rectas en curvas suaves
                     smoothing=0.5      # Nivel de suavizado (valores entre 0.0 y 1.3, por defecto es 0.5)
                 ),
-                marker=dict(size=6, color=color, symbol=simbolo),
-                customdata=[anio] * len(MESES_ES),
-                hovertemplate=("<b>Año: %{customdata}</b><br>Mes: %{x}<br>" + f"{metrica}: " +
-                               "MXN %{y:,.2f}<extra></extra>")))
+                marker=dict(size=6, color=color, symbol=simbolos),
+                customdata=[
+                    [anio, "Parcial" if not pd.isna(incompleto) and bool(incompleto) else "Completo"]
+                    for incompleto in parcial
+                ],
+                hovertemplate=("<b>Año: %{customdata[0]}</b><br>Mes: %{x}<br>" + f"{metrica}: " +
+                               "MXN %{y:,.2f}<br>Cobertura: %{customdata[1]}<extra></extra>")))
+
+    if any(
+        bool(series_anio.get(f"Parcial_{metrica}", pd.DataFrame()).fillna(False).to_numpy().any())
+        for metrica in metricas_sel
+    ):
+        fig.add_trace(go.Scatter(
+            x=[None], y=[None], mode="markers", name="Mes parcial",
+            marker=dict(size=7, color="#555555", symbol="circle-open"),
+            hoverinfo="skip", showlegend=True,
+        ))
                                
     fig.update_xaxes(type="category", categoryorder="array", categoryarray=MESES_ES, showgrid=False)
     fig.update_yaxes(tickformat=",.0f", showgrid=True, gridcolor="rgba(128,128,128,0.18)", zeroline=True, zerolinecolor="rgba(128,128,128,0.5)")

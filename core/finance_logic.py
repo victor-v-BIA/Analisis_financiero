@@ -34,8 +34,8 @@ def resumen_mensual(facturas: pd.DataFrame, complementos: pd.DataFrame, ejercici
     """Una fila por mes de cada ejercicio seleccionado (los 12 meses de cada año, en orden cronológico).
 
     Facturado_* = devengado por fecha de factura (solo Tipo Documento 'Factura', sin NCR). Cobrado_PPD = la suma
-    de Monto MXN de los complementos agrupada por Fecha_Cobro (Fecha de Pago), sin cruzar UUID con facturas. Cobrado_Total = PUE
-    (se asume cobrado al facturar) + Cobrado_PPD.
+    de Monto MXN de los complementos previamente depurados de UUIDs PUE, agrupada por Fecha_Cobro (Fecha de Pago).
+    Cobrado_Total = PUE (se asume cobrado al facturar) + Cobrado_PPD.
     NCR_* = Notas de Crédito por fecha de emisión. Ingreso_Neto = Cobrado_Total - NCR_Total.
     """
     meses = pd.PeriodIndex([f"{a}-{m:02d}" for a in sorted(ejercicios) for m in range(1, 13)], freq="M")
@@ -177,12 +177,11 @@ def excluir_cfdis_divisas(facturas: pd.DataFrame, productos: pd.DataFrame) -> tu
     """Excluye CFDI completos que contienen partidas de las claves de divisas configuradas.
 
     Si los productos incluyen UUID CFDI Recibido, se usa esa relación directa. En bases sin UUID
-    se conserva el cruce conservador por RFC emisor, fecha e importe exacto al centavo.
+    se conserva el cruce conservador por fecha e importe exacto al centavo.
     """
     columnas = {
         "Clave": buscar_columna(productos.columns, "Clave")
         or buscar_columna(productos.columns, "Codigo SAT"),
-        "RFC Emisor": buscar_columna(productos.columns, "RFC Emisor"),
         "Fecha": buscar_columna(productos.columns, "Fecha"),
         "Importe": buscar_columna(productos.columns, "Importe"),
     }
@@ -227,28 +226,27 @@ def excluir_cfdis_divisas(facturas: pd.DataFrame, productos: pd.DataFrame) -> tu
         return resultado, excluir, estadisticas
 
     conceptos = pd.DataFrame({
-        "_RFC": filas[columnas["RFC Emisor"]].fillna("").astype(str).str.strip().str.upper(),
         "_Fecha": a_fecha(filas[columnas["Fecha"]]),
         "_Importe": a_numero(filas[columnas["Importe"]]).round(2),
     }, index=filas.index)
     conceptos = conceptos[
-        conceptos["_RFC"].ne("") & conceptos["_Fecha"].notna() & conceptos["_Importe"].notna()
+        conceptos["_Fecha"].notna() & conceptos["_Importe"].notna()
     ]
     estadisticas["sin_coincidencia"] += len(filas) - len(conceptos)
 
     facturas_validas = facturas.loc[~facturas["Es_NCR"]]
     candidatos = pd.DataFrame({
-        "_RFC": facturas_validas["RFC_Emisor"].fillna("").astype(str).str.strip().str.upper(),
         "_Fecha": facturas_validas["Fecha"],
         "_Importe": pd.to_numeric(facturas_validas["Total"], errors="coerce").round(2),
         "_UUID": facturas_validas["UUID"].fillna("").astype(str).str.strip().str.upper(),
     }, index=facturas_validas.index)
     candidatos = candidatos[
-        candidatos["_RFC"].ne("") & candidatos["_Fecha"].notna()
-        & candidatos["_Importe"].notna() & candidatos["_UUID"].ne("")
+        candidatos["_Fecha"].notna()
+        & candidatos["_Importe"].notna()
+        & candidatos["_UUID"].ne("")
     ]
 
-    columnas_clave = ["_RFC", "_Fecha", "_Importe"]
+    columnas_clave = ["_Fecha", "_Importe"]
     conteo_conceptos = conceptos.groupby(columnas_clave).size().rename("_Conceptos")
     conteo_facturas = candidatos.groupby(columnas_clave).size().rename("_Facturas")
     conteos = pd.concat([conteo_conceptos, conteo_facturas], axis=1).fillna(0).astype(int)
@@ -317,11 +315,14 @@ def excluir_cfdis_divisas_emitidos(
 
 
 def excluir_complementos_de_cfdis(complementos: pd.DataFrame, uuids: set[str]) -> tuple[pd.DataFrame, int | None]:
-    """Excluye complementos enlazados por UUID a CFDI de divisas; None indica que no existe columna de relación."""
-    if not uuids:
+    """Excluye complementos enlazados por UUID a CFDI indicados; None indica que falta la columna de relación."""
+    if not uuids or complementos.empty:
         return complementos.copy(), 0
-    columna_relacion = buscar_columna(complementos.columns, "UUID DR") or buscar_columna(
-        complementos.columns, "Documento Relacionado")
+    columna_relacion = (
+        buscar_columna(complementos.columns, "UUID_DR")
+        or buscar_columna(complementos.columns, "UUID DR")
+        or buscar_columna(complementos.columns, "Documento Relacionado")
+    )
     if columna_relacion is None:
         return complementos.copy(), None
     relacionados = complementos[columna_relacion].fillna("").astype(str).str.strip().str.upper()
@@ -375,8 +376,8 @@ def resumen_mensual_egresos(fac_factura: pd.DataFrame, df_rep: pd.DataFrame, eje
     """Una fila por mes de cada ejercicio seleccionado, análoga a `resumen_mensual` pero para Egresos.
 
     Facturado_* = devengado por fecha de factura (`fac_factura` ya viene sin NCR). Pagado_PPD = Monto_Num de
-    los complementos de pago (`df_rep` ya viene filtrado a los ejercicios seleccionados), agrupado por
-    su fecha de pago (Fecha Pago) vía la columna "Mes" que ya trae asignada.
+    los complementos de pago (`df_rep` ya viene depurado de UUIDs PUE y filtrado a los ejercicios seleccionados),
+    agrupado por su fecha de pago (Fecha Pago) vía la columna "Mes" que ya trae asignada.
     """
     meses = pd.PeriodIndex([f"{a}-{m:02d}" for a in sorted(ejercicios) for m in range(1, 13)], freq="M")
     fac_mes = fac_factura.assign(Mes=fac_factura["Fecha"].dt.to_period("M"))
@@ -398,7 +399,17 @@ def _uuids_pue(facturas: pd.DataFrame) -> frozenset:
     """UUID (normalizado: sin espacios, mayúsculas) de las facturas vigentes con Método de Pago PUE (sin NCR), calculado sobre
     la base completa antes de recortar por la ventana de 5 años: un complemento puede apuntar a una factura PUE de otro año."""
     pue = facturas[~facturas["Es_NCR"] & (facturas["Metodo_Pago"] == "PUE")]
-    return frozenset(pue["UUID"].astype(str).str.strip().str.upper())
+    uuid = pue["UUID"].fillna("").astype(str).str.strip().str.upper()
+    return frozenset(uuid[~uuid.isin(["", "NAN", "NONE", "NULL", "<NA>"])])
+
+
+def excluir_complementos_pue(
+    complementos: pd.DataFrame, facturas: pd.DataFrame
+) -> tuple[pd.DataFrame, int | None]:
+    """Evita sumar como PPD complementos cuyo CFDI relacionado ya se contabilizó como PUE."""
+    return excluir_complementos_de_cfdis(
+        complementos, set(_uuids_pue(facturas))
+    )
 
 
 
@@ -986,22 +997,34 @@ def _balance_documental_mensual(df_fac_ing, df_pago_ing, df_fac_egr, df_pago_egr
 def _flujo_bruto_mensual(balance: dict) -> pd.DataFrame:
     """Ritmo operativo BRUTO por mes (Flujo de Efectivo), a partir del mismo `balance['mensual']` de la Sección 2: 'Cobros'
     (PUE + complementos de Ingresos) y 'Pagos' = Pagos Totales (proveedores PUE + complementos de Egresos + Nómina). Un
-    componente sin registros en el mes queda NaN (nunca se asume $0). Columnas: Año, Mes (1-12), Cobros, Pagos."""
+    flujo permanece visible si tiene registros y queda marcado como parcial cuando falta alguno de sus propios
+    componentes: Cobros requiere su registro, Pagos requiere proveedores y Nómina. `Completo` requiere además los
+    tres pilares fiscales. Columnas: Año, Mes (1-12), Cobros, Pagos, Cobros_Completo, Pagos_Completo, Completo."""
     mensual = balance["mensual"].sort_index()
     cob = balance["cobertura"].reindex(mensual.index)
+    cobros_completo = cob["Cobros"]
+    pagos_completo = cob["Pagos"] & cob["Nomina"]
     return pd.DataFrame({
         "Año": mensual.index.year.to_numpy(), "Mes": mensual.index.month.to_numpy(),
-        "Cobros": mensual["Cobros"].where(cob["Cobros"]).to_numpy(),
-        "Pagos": (mensual["Pagos"] + mensual["Nomina"]).where(cob["Pagos"] | cob["Nomina"]).to_numpy()})
+        "Cobros": mensual["Cobros"].where(cobros_completo).to_numpy(),
+        "Pagos": (mensual["Pagos"] + mensual["Nomina"]).where(cob["Pagos"] | cob["Nomina"]).to_numpy(),
+        "Cobros_Completo": cobros_completo.to_numpy(),
+        "Pagos_Completo": pagos_completo.to_numpy(),
+        "Completo": cob[["Cobros", "Pagos", "Nomina"]].all(axis=1).to_numpy(),
+    })
 
 
 def _promedios_mensuales_historicos(flujo: pd.DataFrame, anios: list[int]) -> pd.DataFrame:
-    """Promedio histórico de Cobros y Pagos por mes calendario (Ene-Dic) sobre los años seleccionados; los meses sin
-    registros de un año no entran al promedio. Columnas: Mes_Num, Mes, Cobros_Promedio, Pagos_Promedio, Anios_Cobros, Anios_Pagos."""
-    sel = flujo[flujo["Año"].isin([int(a) for a in anios])]
-    g = sel.groupby("Mes")
-    out = pd.DataFrame({"Cobros_Promedio": g["Cobros"].mean(), "Pagos_Promedio": g["Pagos"].mean(),
-                        "Anios_Cobros": g["Cobros"].count(), "Anios_Pagos": g["Pagos"].count()}).reindex(range(1, 13))
+    """Promedios por mes calendario: Cobros con registro de Cobros y Pagos con proveedores y Nómina."""
+    base = flujo[flujo["Año"].isin([int(a) for a in anios])]
+    cobros = base[base["Cobros_Completo"]].groupby("Mes")["Cobros"]
+    pagos = base[base["Pagos_Completo"]].groupby("Mes")["Pagos"]
+    out = pd.DataFrame({
+        "Cobros_Promedio": cobros.mean(),
+        "Pagos_Promedio": pagos.mean(),
+        "Anios_Cobros": cobros.count(),
+        "Anios_Pagos": pagos.count(),
+    }).reindex(range(1, 13))
     out[["Anios_Cobros", "Anios_Pagos"]] = out[["Anios_Cobros", "Anios_Pagos"]].fillna(0).astype(int)
     out.insert(0, "Mes", [MESES_ES[m - 1] for m in out.index])
     out.insert(0, "Mes_Num", out.index)
@@ -1011,8 +1034,15 @@ def _promedios_mensuales_historicos(flujo: pd.DataFrame, anios: list[int]) -> pd
 def _ohlc_mensual(flujo: pd.DataFrame, anios: list[int], columna: str) -> pd.DataFrame:
     """OHLC por mes calendario (Ene-Dic) de `columna` ('Cobros' o 'Pagos') para velas japonesas, sobre los años seleccionados:
     Open = flujo bruto del año más antiguo con dato ese mes, Close = el del año más reciente con dato, High / Low = máximo y
-    mínimo históricos de ese mes. Columnas: Mes_Num, Mes, Open, High, Low, Close, Anio_Open, Anio_Close, N_Anios."""
-    sel = flujo[flujo["Año"].isin([int(a) for a in anios])].dropna(subset=[columna]).sort_values("Año")
+    mínimo históricos de ese mes. Cobros requiere su registro y Pagos requiere registros de proveedores y Nómina.
+    Columnas: Mes_Num, Mes, Open, High, Low,
+    Close, Anio_Open, Anio_Close, N_Anios."""
+    columna_completa = f"{columna}_Completo"
+    if columna_completa not in flujo.columns:
+        columna_completa = "Completo"
+    sel = flujo[
+        flujo["Año"].isin([int(a) for a in anios]) & flujo[columna_completa]
+    ].dropna(subset=[columna]).sort_values("Año")
     filas = []
     for m in range(1, 13):
         g = sel[sel["Mes"] == m]
@@ -1063,11 +1093,26 @@ def _limitaciones_cobertura(mensual: pd.DataFrame, cobertura: pd.DataFrame, anio
 
 def _series_anuales_por_mes(flujo: pd.DataFrame, anios: list[int]) -> dict:
     """Series Year-over-Year para la gráfica de Tendencia: {'Cobros': DataFrame, 'Pagos': DataFrame}, cada uno con 12 filas (Mes 1-12)
-    y UNA columna por año seleccionado (orden ascendente) con el flujo bruto de ese mes y año. Un mes sin registros queda NaN."""
+    y UNA columna por año seleccionado (orden ascendente), más 'Parcial_Cobros' y 'Parcial_Pagos' para marcar
+    los meses sin cobertura de cada flujo."""
     sel = sorted(int(a) for a in anios)
     base = flujo[flujo["Año"].isin(sel)]
-    return {col: base.pivot(index="Mes", columns="Año", values=col).reindex(index=range(1, 13), columns=sel)
-            for col in ("Cobros", "Pagos")}
+    series = {
+        col: base.pivot(index="Mes", columns="Año", values=col).reindex(
+            index=range(1, 13), columns=sel
+        )
+        for col in ("Cobros", "Pagos")
+    }
+    for metrica in ("Cobros", "Pagos"):
+        completa = f"{metrica}_Completo"
+        if completa not in base.columns:
+            completa = "Completo"
+        series[f"Parcial_{metrica}"] = (
+            base.assign(Parcial=~base[completa])
+            .pivot(index="Mes", columns="Año", values="Parcial")
+            .reindex(index=range(1, 13), columns=sel)
+        )
+    return series
 
 
 def _resumen_ciclos(prom: pd.DataFrame, ohlc_cobros: pd.DataFrame) -> dict:
@@ -1321,19 +1366,28 @@ def anual_ppd_clientes(
 ) -> pd.DataFrame:
     """Facturación PPD vs. Complementos por año -Clientes-, con los MISMOS pasos que `modulo_ingresos()` (sin
     filtros de ejercicio, o sea todos los años de las facturas): `_facturas_cache` + `excluir_años_incompletos`,
-    `_complementos_cache` (Cobro Efectivo por Fecha_Cobro: fecha de pago),
+    `_complementos_cache` (Cobro Efectivo por Fecha_Cobro: fecha de pago), exclusión de complementos relacionados con PUE,
     `resumen_mensual` y `matriz_anual`. Los complementos NO se reasignan al año de su factura. Lanza KeyError si
     algún archivo no trae las columnas esperadas."""
     if facturas is None:
         facturas, _ = _facturas_cache(
             f_fac.name, f_fac.getvalue(), CODIGO_VERSION
         )
+    uuids_pue = _uuids_pue(facturas)
     if anios is None:
         anios = obtener_anios_analisis(facturas)
     facturas, _ = excluir_años_incompletos(facturas, "Fecha", "Facturas", anios)
     log_paso("PPD ingresos | Inicio de lectura de complementos")
     rep_total, _ = _complementos_cache(f_rep.name, f_rep.getvalue(), CODIGO_VERSION)
     log_df("PPD ingresos | Complementos normalizados", rep_total)
+    rep_total, pagos_pue_excluidos = excluir_complementos_de_cfdis(
+        rep_total, set(uuids_pue)
+    )
+    if pagos_pue_excluidos is None:
+        raise KeyError(
+            "Los complementos de ingresos no incluyen UUID_DR ni Documento "
+            "Relacionado para excluir pagos de facturas PUE."
+        )
     if uuids_excluir_divisas:
         rep_total, pagos_excluidos = excluir_complementos_de_cfdis(
             rep_total, uuids_excluir_divisas
@@ -1364,9 +1418,10 @@ def anual_ppd_proveedores(
 ) -> pd.DataFrame:
     """Igual que `anual_ppd_clientes` para Egresos, con los MISMOS pasos que `modulo_egresos()`:
     `_facturas_egresos_cache` + `excluir_años_incompletos`, `preparar_complementos_egresos` (Monto MXN por su
-    propia fecha: Fecha Pago) y `matriz_anual_egresos`."""
+    propia fecha: Fecha Pago), exclusión de complementos relacionados con PUE y `matriz_anual_egresos`."""
     if facturas is None:
         facturas, _ = _facturas_egresos_cache(f_fac.name, f_fac.getvalue(), CODIGO_VERSION)
+    uuids_pue = _uuids_pue(facturas)
     if anios is None:
         anios = obtener_anios_analisis(None, facturas)
     facturas, _ = excluir_años_incompletos(facturas, "Fecha", "Facturación recibida", anios)
@@ -1381,6 +1436,14 @@ def anual_ppd_proveedores(
     faltantes = [n for n, c in (("Monto MXN", col_monto), (nombre_fecha, col_fecha)) if c is None]
     if faltantes:
         raise KeyError(f"Faltan columnas: {faltantes}. Columnas encontradas: {list(df_rep.columns)}")
+    df_rep, pagos_pue_excluidos = excluir_complementos_de_cfdis(
+        df_rep, set(uuids_pue)
+    )
+    if pagos_pue_excluidos is None:
+        raise KeyError(
+            "Los complementos de egresos no incluyen UUID DR ni Documento "
+            "Relacionado para excluir pagos de facturas PUE."
+        )
     if uuids_excluir_divisas:
         df_rep, pagos_excluidos = excluir_complementos_de_cfdis(
             df_rep, uuids_excluir_divisas
@@ -1407,8 +1470,8 @@ def rep_mensual_clientes(
     uuids_excluir_divisas: set[str] | None = None,
 ) -> tuple[pd.Series | None, str | None]:
     """Complementos de Clientes por MES con los MISMOS pasos que `modulo_ingresos()` / `anual_ppd_clientes()`:
-    `_complementos_cache` (Cobro Efectivo = Saldo Inicial − Saldo Final por Fecha_Cobro: fecha de pago),
-    `excluir_años_incompletos` y solo los años de las facturas.
+    `_complementos_cache` (Cobro Efectivo = Saldo Inicial − Saldo Final por Fecha_Cobro: fecha de pago), exclusión
+    de REP relacionados con facturas PUE, `excluir_años_incompletos` y solo los años de las facturas.
     Devuelve (serie 'Mes' -> importe | None, motivo | None)."""
     try:
         if facturas is None:
@@ -1418,8 +1481,15 @@ def rep_mensual_clientes(
         uuids_pue = _uuids_pue(facturas)   # cruce de UUIDs: el PUE ya se suma como factura, su REP no se suma otra vez
         if anios is None:
             anios = obtener_anios_analisis(facturas)
-        facturas, _ = excluir_años_incompletos(facturas, "Fecha", "Facturas", anios)
         rep, _ = _complementos_cache(f_rep.name, f_rep.getvalue(), CODIGO_VERSION)
+        rep, pagos_pue_excluidos = excluir_complementos_de_cfdis(
+            rep, set(uuids_pue)
+        )
+        if pagos_pue_excluidos is None:
+            raise KeyError(
+                "Los complementos de ingresos no incluyen UUID_DR ni Documento "
+                "Relacionado para excluir pagos de facturas PUE."
+            )
         if uuids_excluir_divisas:
             rep, pagos_excluidos = excluir_complementos_de_cfdis(
                 rep, uuids_excluir_divisas
@@ -1429,13 +1499,14 @@ def rep_mensual_clientes(
                     "Los complementos de ingresos no incluyen UUID_DR para excluir pagos "
                     "relacionados con CFDI de divisas."
                 )
+        facturas, _ = excluir_años_incompletos(
+            facturas, "Fecha", "Facturas", anios
+        )
         rep, _ = excluir_años_incompletos(rep, "Fecha_Cobro", "Complementos de pago", anios)
     except KeyError as e:
         return None, e.args[0]
     ejercicios = sorted(int(a) for a in anios)
     rep = rep[rep["Fecha_Cobro"].dt.year.isin(ejercicios)]
-    if len(uuids_pue) and "UUID_DR" in rep.columns:
-        rep = rep[~rep["UUID_DR"].isin(uuids_pue)]
     return rep.groupby(rep["Fecha_Cobro"].dt.to_period("M"))["Cobro_Efectivo"].sum(), None
 
 
@@ -1448,7 +1519,8 @@ def rep_mensual_proveedores(
     pagos: pd.DataFrame | None = None,
 ) -> tuple[pd.Series | None, str | None]:
     """Complementos de Proveedores por MES con los MISMOS pasos que `modulo_egresos()` / `anual_ppd_proveedores()`:
-    `preparar_complementos_egresos` (Monto MXN por su propia fecha: Fecha Pago) y solo los años de la facturación recibida (`excluir_años_incompletos`)."""
+    `preparar_complementos_egresos` (Monto MXN por Fecha Pago), exclusión de REP relacionados con facturas PUE y
+    CFDI de divisas, y solo los años de la facturación recibida (`excluir_años_incompletos`)."""
     try:
         if facturas is None:
             facturas, _ = _facturas_egresos_cache(
@@ -1466,7 +1538,7 @@ def rep_mensual_proveedores(
         f_rep,
         columnas_objetivo={
             "Monto MXN", "Fecha Pago", "Fecha de Pago", "Estatus",
-            "Documento Relacionado", "UUID DR", "Saldo Inicial", "Saldo Final",
+            "Documento Relacionado", "UUID DR", "UUID_DR", "Saldo Inicial", "Saldo Final",
         },
     )
     col_monto, col_fecha = buscar_columna(df_rep.columns, "Monto MXN"), buscar_columna(df_rep.columns, nombre_fecha)
@@ -1476,13 +1548,23 @@ def rep_mensual_proveedores(
     col_est = buscar_columna(df_rep.columns, "Estatus")
     if col_est is not None:   # solo complementos vigentes
         df_rep = df_rep[df_rep[col_est].astype(str).str.strip().str.upper().isin(["VIGENTE", "ACTIVO"])]
-    col_rel = buscar_columna(df_rep.columns, "Documento Relacionado") or buscar_columna(df_rep.columns, "UUID DR")
-    if col_rel is not None:
-        relacionados = df_rep[col_rel].fillna("").astype(str).str.strip().str.upper()
-        excluir = relacionados.isin(uuids_pue)
-        if uuids_excluir_divisas:
-            excluir |= relacionados.isin(uuids_excluir_divisas)
-        df_rep = df_rep[~excluir]
+    df_rep, pagos_pue_excluidos = excluir_complementos_de_cfdis(
+        df_rep, set(uuids_pue)
+    )
+    if pagos_pue_excluidos is None:
+        return None, (
+            "La Base de PAGO no incluye UUID DR ni Documento Relacionado "
+            "para excluir pagos de facturas PUE."
+        )
+    if uuids_excluir_divisas:
+        df_rep, pagos_divisas_excluidos = excluir_complementos_de_cfdis(
+            df_rep, uuids_excluir_divisas
+        )
+        if pagos_divisas_excluidos is None:
+            return None, (
+                "La Base de PAGO no incluye UUID DR ni Documento Relacionado "
+                "para excluir CFDI de divisas."
+            )
     df_rep = preparar_complementos_egresos(df_rep, col_monto, col_fecha)
     df_rep = df_rep[df_rep["Año"].isin(ejercicios)]
     return df_rep.groupby("Mes")["Monto_Num"].sum(), None

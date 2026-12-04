@@ -6,16 +6,30 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
+from config import CLAVES_DIVISAS_EXCLUIR
+from components.charts import _grafica_ciclos_lineas
 from core.finance_logic import (
     _balance_documental_mensual,
+    _anios_cobertura_completa,
+    _flujo_bruto_mensual,
+    _ohlc_mensual,
+    _promedios_mensuales_historicos,
+    _series_anuales_por_mes,
+    _uuids_pue,
     _valor_mxn_facturas,
     anual_ppd_clientes,
+    anual_ppd_proveedores,
     facturas_a_mxn,
     excluir_cfdis_divisas,
     excluir_complementos_de_cfdis,
+    excluir_complementos_pue,
     excluir_cfdis_divisas_emitidos,
     matriz_anual,
+    matriz_anual_egresos,
+    ncr_por_año,
+    ncr_por_año_egresos,
     resumen_mensual,
+    resumen_mensual_egresos,
 )
 from core.loader import (
     _anios_analisis_cache,
@@ -29,6 +43,7 @@ from core.loader import (
     _concentracion_cache,
     _clasificar_base_clase_sat,
     _factor_mxn_productos,
+    _operaciones_divisas_cache,
     _resumen_sf_cache,
     anios_5_archivos,
     cargar_base,
@@ -39,6 +54,7 @@ from core.loader import (
     leer_facturas,
     leer_facturas_egresos,
     materializar_archivos_subidos,
+    preparar_complementos_egresos,
 )
 from utils import _ArchivoMem, _ContenidoEnDisco
 from views.income_view import _excluir_divisas_productos_emitidos
@@ -267,6 +283,198 @@ class CurrencyConversionTests(unittest.TestCase):
             optimizado["n_excluidas_moneda"],
         )
 
+    def test_partial_months_are_marked_and_excluded_from_cycle_candles(self):
+        index = pd.period_range("2024-01", "2025-12", freq="M")
+        mensual = pd.DataFrame({
+            "Cobros": [500.0 if p == pd.Period("2025-01", freq="M") else 100.0 for p in index],
+            "Pagos": [0.0 if p == pd.Period("2025-02", freq="M") else 50.0 for p in index],
+            "Nomina": [0.0 if p == pd.Period("2025-01", freq="M") else 20.0 for p in index],
+        }, index=index)
+        mensual.index.name = "Mes"
+        mensual["Balance"] = mensual["Cobros"] - mensual["Pagos"] - mensual["Nomina"]
+        cobertura = pd.DataFrame(True, index=index, columns=["Cobros", "Pagos", "Nomina"])
+        cobertura.loc[pd.Period("2025-01", freq="M"), "Nomina"] = False
+        cobertura.loc[pd.Period("2025-02", freq="M"), "Pagos"] = False
+        cobertura.loc[pd.Period("2025-03", freq="M"), "Cobros"] = False
+
+        flujo = _flujo_bruto_mensual({
+            "mensual": mensual,
+            "cobertura": cobertura,
+        })
+
+        self.assertEqual(_anios_cobertura_completa(mensual, cobertura), [2024])
+        self.assertFalse(flujo.loc[(flujo["Año"] == 2025) & (flujo["Mes"] == 1), "Completo"].iloc[0])
+        self.assertEqual(
+            flujo.loc[(flujo["Año"] == 2025) & (flujo["Mes"] == 1), "Pagos"].iloc[0],
+            50.0,
+        )
+
+        series = _series_anuales_por_mes(flujo, [2024, 2025])
+        self.assertTrue(series["Parcial_Pagos"].loc[1, 2025])
+        self.assertTrue(series["Parcial_Cobros"].loc[3, 2025])
+        figura = _grafica_ciclos_lineas(series, [2024, 2025], ["Pagos"])
+        traza_2024, traza_2025 = figura.data[:2]
+        self.assertEqual(traza_2024.marker.symbol[0], "square")
+        self.assertEqual(traza_2025.marker.symbol[0], "square-open")
+        self.assertEqual(traza_2025.customdata[0][1], "Parcial")
+        self.assertEqual(figura.data[2].name, "Mes parcial")
+
+        promedio = _promedios_mensuales_historicos(flujo, [2024, 2025])
+        enero_promedio = promedio.loc[promedio["Mes_Num"] == 1].iloc[0]
+        self.assertEqual(enero_promedio["Cobros_Promedio"], 300.0)
+        self.assertEqual(enero_promedio["Anios_Cobros"], 2)
+        marzo_promedio = promedio.loc[promedio["Mes_Num"] == 3].iloc[0]
+        self.assertEqual(marzo_promedio["Cobros_Promedio"], 100.0)
+        self.assertEqual(marzo_promedio["Anios_Cobros"], 1)
+
+        velas_cobros = _ohlc_mensual(flujo, [2024, 2025], "Cobros")
+        enero_vela = velas_cobros.loc[velas_cobros["Mes_Num"] == 1].iloc[0]
+        self.assertEqual(enero_vela["Open"], 100.0)
+        self.assertEqual(enero_vela["Close"], 500.0)
+        self.assertEqual(enero_vela["N_Anios"], 2)
+
+        velas_pagos = _ohlc_mensual(flujo, [2024, 2025], "Pagos")
+        enero_pagos = velas_pagos.loc[velas_pagos["Mes_Num"] == 1].iloc[0]
+        self.assertEqual(enero_pagos["Open"], 70.0)
+        self.assertEqual(enero_pagos["Close"], 70.0)
+        self.assertEqual(enero_pagos["N_Anios"], 1)
+        marzo_pagos = velas_pagos.loc[velas_pagos["Mes_Num"] == 3].iloc[0]
+        self.assertEqual(marzo_pagos["N_Anios"], 2)
+
+    def test_annual_fiscal_flow_matches_income_and_expense_totals_after_pue_rep_exclusion(self):
+        ejercicios = [2025]
+        ingresos = pd.DataFrame({
+            "UUID": ["ING-PUE", "ING-PPD"],
+            "Fecha": pd.to_datetime(["2025-01-15", "2025-02-15"]),
+            "Metodo_Pago": ["PUE", "PPD"],
+            "Total": [100.0, 200.0],
+            "Es_NCR": [False, False],
+        })
+        ingresos_rep = pd.DataFrame({
+            "UUID_DR": ["ING-PUE", "ING-PPD"],
+            "Fecha_Cobro": pd.to_datetime(["2025-02-01", "2025-03-01"]),
+            "Cobro_Efectivo": [10.0, 80.0],
+        })
+        ingresos_rep_sin_filtrar = ingresos_rep.copy()
+        ingresos_rep, pue_excluidos = excluir_complementos_pue(
+            ingresos_rep, ingresos
+        )
+        self.assertEqual(pue_excluidos, 1)
+        desglose_ingresos = matriz_anual(
+            resumen_mensual(ingresos, ingresos_rep, ejercicios),
+            ncr_por_año(ingresos),
+        )
+        cobrado_total = desglose_ingresos.loc[
+            "2025", "Cobrado Total (PUE + Complementos)"
+        ]
+        with patch(
+            "core.finance_logic._complementos_cache",
+            return_value=(ingresos_rep_sin_filtrar, []),
+        ):
+            anual_ingresos_ppd = anual_ppd_clientes(
+                _ArchivoMem("facturas.csv", b""),
+                _ArchivoMem("complementos.csv", b""),
+                anios=ejercicios,
+                facturas=ingresos,
+            )
+        self.assertEqual(anual_ingresos_ppd.loc[0, "Complementos"], 80.0)
+
+        egresos = pd.DataFrame({
+            "UUID": ["EGR-PUE", "EGR-PPD"],
+            "Fecha": pd.to_datetime(["2025-01-15", "2025-02-15"]),
+            "Metodo_Pago": ["PUE", "PPD"],
+            "Total": [50.0, 120.0],
+            "Es_NCR": [False, False],
+        })
+        egresos_rep = pd.DataFrame({
+            "UUID DR": ["EGR-PUE", "EGR-PPD"],
+            "Fecha Pago": ["2025-02-01", "2025-03-01"],
+            "Monto MXN": [30.0, 60.0],
+            "Estatus": ["Activo", "Vigente"],
+        })
+        egresos_rep_sin_filtrar = egresos_rep.copy()
+        egresos_rep = preparar_complementos_egresos(
+            egresos_rep, "Monto MXN", "Fecha Pago"
+        )
+        egresos_rep, pue_excluidos = excluir_complementos_pue(
+            egresos_rep, egresos
+        )
+        self.assertEqual(pue_excluidos, 1)
+        resumen_egresos = resumen_mensual_egresos(
+            egresos, egresos_rep, ejercicios
+        )
+        pagado_total = resumen_egresos["Pagado_Total"].sum()
+        nomina_por_anio = pd.Series([25.0], index=pd.Index([2025], name="Año"))
+        desglose_egresos = matriz_anual_egresos(
+            egresos,
+            egresos_rep.groupby("Año")["Monto_Num"].sum(),
+            ncr_por_año_egresos(egresos),
+            nomina_por_anio,
+            ejercicios,
+        )
+        egreso_total = desglose_egresos.loc[
+            "2025", "Egreso Total (Operación + Nómina)"
+        ]
+        with patch(
+            "core.finance_logic.cargar_base",
+            return_value=egresos_rep_sin_filtrar,
+        ):
+            anual_egresos_ppd = anual_ppd_proveedores(
+                _ArchivoMem("facturas.csv", b""),
+                _ArchivoMem("complementos.csv", b""),
+                anios=ejercicios,
+                facturas=egresos,
+            )
+        self.assertEqual(anual_egresos_ppd.loc[0, "Complementos"], 60.0)
+
+        ingresos_flujo = ingresos.rename(
+            columns={"Metodo_Pago": "Metodo de Pago"}
+        ).assign(
+            Estatus="Activo",
+            **{"Tipo Documento": "Factura", "Moneda": "MXN"},
+        )
+        egresos_flujo = egresos.rename(
+            columns={"Metodo_Pago": "Metodo de Pago"}
+        ).assign(
+            Estatus="Activo",
+            **{"Tipo Documento": "Factura", "Moneda": "MXN"},
+        )
+        nomina = pd.DataFrame({
+            "Fecha de Pago": ["2025-04-15"],
+            "Total": [25.0],
+            "Estatus": ["Activo"],
+        })
+        flujo = _balance_documental_mensual(
+            None,
+            None,
+            None,
+            None,
+            nomina,
+            rep_ing=(
+                ingresos_rep.groupby(
+                    ingresos_rep["Fecha_Cobro"].dt.to_period("M")
+                )["Cobro_Efectivo"].sum(),
+                None,
+            ),
+            rep_egr=(
+                egresos_rep.groupby("Mes")["Monto_Num"].sum(),
+                None,
+            ),
+            anios=tuple(ejercicios),
+            pue_precalculados=(
+                _valor_mxn_facturas(ingresos_flujo, "PUE"),
+                _valor_mxn_facturas(egresos_flujo, "PUE"),
+            ),
+        )
+
+        self.assertEqual(pagado_total, 110.0)
+        self.assertEqual(cobrado_total, 180.0)
+        self.assertEqual(egreso_total, 135.0)
+        self.assertAlmostEqual(
+            flujo["mensual"]["Balance"].sum(),
+            cobrado_total - egreso_total,
+        )
+
     def test_complement_reader_preserves_values_and_filters_with_reduced_intermediates(self):
         source = (
             b"UUID,Monto MXN,Fecha de Pago,Estatus,RFC Emisor,"
@@ -292,6 +500,16 @@ class CurrencyConversionTests(unittest.TestCase):
         self.assertEqual(resultado["UUID_DR"].tolist(), ["REF-2", "REF-1"])
         self.assertTrue(any("1 filas descartadas por Estatus" in aviso for aviso in avisos))
         self.assertTrue(any("1 filas con" in aviso and "Monto MXN" in aviso for aviso in avisos))
+
+    def test_complement_reader_accepts_underscored_related_invoice_uuid(self):
+        source = (
+            b"UUID,Monto MXN,Fecha de Pago,UUID_DR\n"
+            b"P1,25.00,2025-02-01,REF-1\n"
+        )
+
+        resultado, _ = leer_complementos("complementos.csv", source)
+
+        self.assertEqual(resultado["UUID_DR"].tolist(), ["REF-1"])
 
     def test_income_complement_annual_breakdown_uses_payment_year_without_invoice_uuid_match(self):
         complements = pd.DataFrame({
@@ -337,14 +555,12 @@ class CurrencyConversionTests(unittest.TestCase):
     def test_excluir_cfdis_divisas_does_not_mutate_input_dataframes(self):
         facturas = pd.DataFrame({
             "UUID": ["MATCH", "KEEP"],
-            "RFC_Emisor": ["AAA010101AAA", "BBB010101BBB"],
             "Fecha": pd.to_datetime(["2025-01-01", "2025-01-02"]),
             "Total": [100.0, 200.0],
             "Es_NCR": [False, False],
         })
         productos = pd.DataFrame({
             "Clave": ["84121600"],
-            "RFC Emisor": ["AAA010101AAA"],
             "Fecha": ["2025-01-01"],
             "Importe": [100.0],
         })
@@ -360,6 +576,57 @@ class CurrencyConversionTests(unittest.TestCase):
         self.assertEqual(estadisticas["coincidencias"], 1)
         pd.testing.assert_frame_equal(facturas, facturas_originales)
         pd.testing.assert_frame_equal(productos, productos_originales)
+
+    def test_received_currency_fallback_leaves_date_amount_collisions_unmatched(self):
+        facturas = pd.DataFrame({
+            "UUID": ["SUPPLIER-A", "SUPPLIER-B"],
+            "Fecha": pd.to_datetime(["2025-01-01", "2025-01-01"]),
+            "Total": [100.0, 100.0],
+            "Es_NCR": [False, False],
+        })
+        productos = pd.DataFrame({
+            "Clave": ["84121600"],
+            "Fecha": ["2025-01-01"],
+            "Importe": [100.0],
+        })
+
+        resultado, uuids, estadisticas = excluir_cfdis_divisas(
+            facturas, productos
+        )
+
+        self.assertEqual(resultado["UUID"].tolist(), ["SUPPLIER-A", "SUPPLIER-B"])
+        self.assertEqual(uuids, set())
+        self.assertEqual(estadisticas["ambiguos"], 1)
+
+    def test_currency_operations_use_only_configured_sat_prefixes(self):
+        claves = list(CLAVES_DIVISAS_EXCLUIR) + [
+            "841216000",
+            "84121608",
+            "841216",
+            "10101010",
+        ]
+        products = pd.DataFrame({
+            "Clave": claves,
+            "Descripcion": ["Compra USD"] * len(claves),
+            "Fecha": ["2025-01-15"] * len(claves),
+            "RFC Emisor": ["SUPPLIER"] * len(claves),
+            "Razon Social Emisor": ["Proveedor"] * len(claves),
+            "Cantidad": [1] * len(claves),
+            "Valor Unitario": [18.5] * len(claves),
+            "Importe": [18.5] * len(claves),
+            "Moneda": ["USD"] * len(claves),
+        })
+
+        resultado = _operaciones_divisas_cache(
+            "productos.csv",
+            products.to_csv(index=False).encode("utf-8"),
+            "test-version",
+        )
+
+        self.assertEqual(
+            set(resultado["Clave"]),
+            set(CLAVES_DIVISAS_EXCLUIR) | {"841216000"},
+        )
 
     def test_received_currency_exclusion_uses_only_requested_prefixes_and_uuid(self):
         uuids = [f"DIVISA-{i}" for i in range(8)]

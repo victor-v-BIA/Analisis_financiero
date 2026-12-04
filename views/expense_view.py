@@ -23,7 +23,8 @@ from config import (CODIGO_VERSION, COLUMNAS_FACTURAS_EGR_REQUERIDAS,
 
 from core.finance_logic import (facturas_a_mxn,resumen_egresos,ncr_por_año_egresos,diferencia_ppd,
                                 matriz_anual_egresos,_preparar_concentracion,_resumen_nomina_gastos,
-                                excluir_cfdis_divisas,excluir_complementos_de_cfdis,_es_nomina_ingresos)
+                                excluir_cfdis_divisas,excluir_complementos_de_cfdis,
+                                excluir_complementos_pue,_es_nomina_ingresos)
 
 from components.charts import (_fig_egresos_tiempo,_fig_lineas_por_anio,_fig_pie_nomina_gastos,
                                _html_resumen_nomina_gastos,_fig_pie_metodo_pago,
@@ -54,15 +55,17 @@ def modulo_egresos(file_egresos_facturas, file_egresos_pago, file_nomina, anios_
                                               file_egresos_facturas.getvalue(),CODIGO_VERSION)
         if anios_5 is None:
             anios_5 = obtener_anios_analisis(None, facturas)
-        facturas, _ = excluir_años_incompletos(facturas, "Fecha", "Facturación recibida", anios_5)
         facturas, n_sin_tc = facturas_a_mxn(facturas)       # importes en moneda extranjera -> MXN antes de agregarlos
     except KeyError as e:
         st.error(f"'{file_egresos_facturas.name}' no tiene el formato esperado de facturación recibida. "
                  f"{e.args[0]}")
         st.stop()
-    anios_facturas_sin_filtro_divisas = set(
-        facturas["Fecha"].dt.year.dropna().astype(int).unique()
-    )
+    facturas_sin_filtro_divisas = facturas
+    anios_ventana = {int(anio) for anio in anios_5}
+    anios_facturas_sin_filtro_divisas = {
+        int(anio) for anio in facturas["Fecha"].dt.year.dropna().unique()
+        if int(anio) in anios_ventana
+    }
     uuids_divisas = set()
     if file_egresos_productos is not None:
         try:
@@ -76,10 +79,10 @@ def modulo_egresos(file_egresos_facturas, file_egresos_pago, file_nomina, anios_
             facturas, uuids_divisas, estadisticas_divisas = excluir_cfdis_divisas(facturas, productos)
         except (KeyError, ValueError) as e:
             st.error(f"'{file_egresos_productos.name}' no tiene la estructura esperada para detectar compras "
-                     f"de divisas. {e}")
+                     f"con claves {', '.join(CLAVES_DIVISAS_EXCLUIR)}. {e}")
             st.stop()
         st.caption(
-            f"Filtro de divisas: se excluyeron {estadisticas_divisas['cfdis_excluidos']} CFDI completos "
+            f"Exclusión financiera por clave SAT: se excluyeron {estadisticas_divisas['cfdis_excluidos']} CFDI completos "
             f"con partidas de las claves {', '.join(CLAVES_DIVISAS_EXCLUIR)}."
         )
         no_vinculadas = (
@@ -88,14 +91,20 @@ def modulo_egresos(file_egresos_facturas, file_egresos_pago, file_nomina, anios_
         )
         if no_vinculadas:
             st.warning(
-                f"No se pudieron vincular {no_vinculadas} partida(s) de divisas "
+                f"No se pudieron vincular {no_vinculadas} partida(s) con claves "
+                f"{', '.join(CLAVES_DIVISAS_EXCLUIR)} "
                 "con un CFDI de forma inequívoca; no se depuraron."
             )
     else:
         st.warning(
-            "No se aplicó la depuración de las claves de divisas en Egresos: "
+            f"No se aplicó la depuración de las claves {', '.join(CLAVES_DIVISAS_EXCLUIR)} "
+            "en Egresos: "
             "falta la base CFDIs Recibidos Productos."
         )
+    facturas_completas = facturas
+    facturas = facturas[
+        facturas["Fecha"].dt.year.isin(anios_ventana)
+    ].copy()
     if n_sin_tc:
         st.warning(f"{n_sin_tc} factura(s) recibida(s) en moneda extranjera sin Tipo de Cambio válido se excluyeron: no se pueden convertir a MXN.")
     if facturas.empty and not uuids_divisas:
@@ -126,8 +135,15 @@ def modulo_egresos(file_egresos_facturas, file_egresos_pago, file_nomina, anios_
     if fac.empty and not hay_facturas_sin_filtro_divisas:
         st.warning("No hay facturas recibidas para los ejercicios seleccionados.")
         st.stop()
-    if fac.empty and uuids_divisas:
-        st.info("Los CFDI coincidentes con compras de divisas cubren toda la facturación de los ejercicios seleccionados.")
+    facturas_divisas_seleccionadas = facturas_sin_filtro_divisas[
+        facturas_sin_filtro_divisas["Fecha"].dt.year.isin(ejercicios)
+        & facturas_sin_filtro_divisas["UUID"].fillna("").astype(str).str.strip().str.upper().isin(uuids_divisas)
+    ]
+    if fac.empty and not facturas_divisas_seleccionadas.empty:
+        st.info(
+            f"Los CFDI coincidentes con las claves {', '.join(CLAVES_DIVISAS_EXCLUIR)} "
+            "cubren toda la facturación de los ejercicios seleccionados."
+        )
 
     # -- Complementos de Pago (Base PAGO, Flujo de Efectivo) --
     etiqueta_base = "Base de PAGO"
@@ -142,19 +158,35 @@ def modulo_egresos(file_egresos_facturas, file_egresos_pago, file_nomina, anios_
             st.stop()
 
         df_rep = preparar_complementos_egresos(df_rep, col_monto, col_fecha)
+        df_rep, pagos_pue_excluidos = excluir_complementos_pue(
+            df_rep, facturas_completas
+        )
+        if pagos_pue_excluidos is None:
+            st.error(
+                "No se pueden excluir complementos relacionados con facturas PUE: "
+                "la Base de PAGO no incluye UUID DR ni Documento Relacionado."
+            )
+            st.stop()
+        if pagos_pue_excluidos:
+            st.caption(
+                f"Se excluyeron {pagos_pue_excluidos} complemento(s) "
+                "relacionado(s) con facturas PUE ya contabilizadas por emisión."
+            )
         if uuids_divisas:
             df_rep, pagos_divisas_excluidos = excluir_complementos_de_cfdis(
                 df_rep, uuids_divisas
             )
             if pagos_divisas_excluidos is None:
                 st.error(
-                    "No se pueden excluir los complementos vinculados con CFDI de divisas: "
+                    "No se pueden excluir complementos vinculados con CFDI que "
+                    f"contienen las claves {', '.join(CLAVES_DIVISAS_EXCLUIR)}: "
                     "la Base de PAGO no incluye UUID DR ni Documento Relacionado."
                 )
                 st.stop()
             st.caption(
                 f"Se excluyeron {pagos_divisas_excluidos} complemento(s) "
-                "relacionado(s) con los CFDI depurados."
+                f"relacionado(s) con CFDI que contienen las claves "
+                f"{', '.join(CLAVES_DIVISAS_EXCLUIR)}."
             )
 
         df_rep_f = df_rep[df_rep["Año"].isin(ejercicios)]

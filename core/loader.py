@@ -39,7 +39,7 @@ from config import (CODIGO_VERSION, COLS_FACTURAS,
                     COLS_COMPLEMENTOS,COLS_COMPLEMENTOS_OPCIONALES,
                     COL_FECHA_REP,ANIOS_VENTANA, MES_ABREV, DIAS_GRACIA_PPD,
                     RUTA_ITAEE_DEFAULT, RUTA_INPP_DEFAULT, RUTA_INPC_DEFAULT,
-                    PREFIJO_DIVISAS, DIAS_DESFASE_ALERTA, COLUMNAS_OPERACIONES_DIVISAS,COLS_EMITIDOS_PRODUCTOS,
+                    DIAS_DESFASE_ALERTA, COLUMNAS_OPERACIONES_DIVISAS,COLS_EMITIDOS_PRODUCTOS,
                     COLS_EMITIDOS_PRODUCTOS_OPC,ETIQUETA_CLAVE_GENERICA,CLASE_GENERICA_SAT,
                     CLAVES_DIVISAS_EXCLUIR)
 
@@ -1759,7 +1759,7 @@ def _balance_cache_data(
 
     columnas_pago_egr = {
         "Monto MXN", "Fecha Pago", "Fecha de Pago", "Estatus",
-        "Documento Relacionado", "UUID DR", "Saldo Inicial", "Saldo Final",
+        "Documento Relacionado", "UUID DR", "UUID_DR", "Saldo Inicial", "Saldo Final",
     }
     log_paso("Dashboard Ejecutivo | Balance mensual | Lectura mínima de pagos de proveedores")
     df_pago_egr = leer_archivo(
@@ -1767,7 +1767,8 @@ def _balance_cache_data(
     )
     if uuids_divisas:
         columna_relacion = (
-            buscar_columna(df_pago_egr.columns, "UUID DR")
+            buscar_columna(df_pago_egr.columns, "UUID_DR")
+            or buscar_columna(df_pago_egr.columns, "UUID DR")
             or buscar_columna(df_pago_egr.columns, "Documento Relacionado")
         )
         if columna_relacion is None:
@@ -1807,12 +1808,13 @@ def _balance_cache_data(
             columnas_objetivo={
                 "Fecha de Pago", "Fecha Pago", "Estatus", "Monto MXN",
                 "Saldo Inicial", "Saldo Final",
-                "UUID DR", "Documento Relacionado",
+                "UUID DR", "UUID_DR", "Documento Relacionado",
             },
         )
         if uuids_ing_excluir_divisas:
             columna_relacion = (
-                buscar_columna(df_pago_ing.columns, "UUID DR")
+                buscar_columna(df_pago_ing.columns, "UUID_DR")
+                or buscar_columna(df_pago_ing.columns, "UUID DR")
                 or buscar_columna(df_pago_ing.columns, "Documento Relacionado")
             )
             if columna_relacion is None:
@@ -2166,7 +2168,7 @@ def _facturacion_anual_cache(
 def _operaciones_divisas_cache_data(
     nombre: str, _contenido, version: str, huella_contenido: str
 ) -> pd.DataFrame:
-    """Devuelve conceptos 841216 USD/EUR normalizados; marca duplicados solo con orden explícita y filas idénticas."""
+    """Devuelve conceptos con claves SAT configuradas y USD/EUR normalizados; marca duplicados solo con orden explícita y filas idénticas."""
     df = leer_archivo(nombre, _contenido)
     if isinstance(df, pd.DataFrame) and df.empty and not len(df.columns):
         return pd.DataFrame(columns=COLUMNAS_OPERACIONES_DIVISAS)
@@ -2189,7 +2191,7 @@ def _operaciones_divisas_cache_data(
     }
     df = resolver_columnas(df, requeridas, opcionales)
     clave = df["Clave"].fillna("").astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
-    df = df.loc[clave.str.startswith(PREFIJO_DIVISAS, na=False)].copy()
+    df = df.loc[clave.str.startswith(CLAVES_DIVISAS_EXCLUIR, na=False)].copy()
     if df.empty:
         return pd.DataFrame(columns=COLUMNAS_OPERACIONES_DIVISAS)
 

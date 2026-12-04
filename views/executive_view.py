@@ -22,7 +22,7 @@ from config import (CODIGO_VERSION, MESES_ES, VISTAS_CICLOS,
                     METRICAS_VISUALIZAR, PLAZO_DEFECTO_MESES,
                     PLAZO_MIN_MESES, PLAZO_MAX_MESES,
                     MARGEN_COMERCIAL_DEFECTO, TIIE_DEFECTO,
-                    PREFIJO_DIVISAS,PALETA_AZULES_BIA,
+                    PALETA_AZULES_BIA,
                     CLAVES_DIVISAS_EXCLUIR)
 from debug_log import log_df, log_paso
 
@@ -114,24 +114,27 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
                 st.stop()
     elif file_ingresos_productos is not None:
         st.warning(
-            "No se aplicó la depuración de las claves de divisas en el Dashboard "
+            f"No se aplicó la depuración de las claves "
+            f"{', '.join(CLAVES_DIVISAS_EXCLUIR)} en Ingresos del Dashboard "
             "Ejecutivo: falta la Facturación Emitida."
         )
     else:
         st.warning(
-            "No se aplicó la depuración de las claves de divisas en Ingresos del "
-            "Dashboard Ejecutivo: falta la base CFDIs Emitidos Productos."
+            f"No se aplicó la depuración de las claves "
+            f"{', '.join(CLAVES_DIVISAS_EXCLUIR)} en Ingresos del Dashboard "
+            "Ejecutivo: falta la base CFDIs Emitidos Productos."
         )
     if estadisticas_ing_divisas is not None:
         st.caption(
-            f"Filtro de Ingresos: {estadisticas_ing_divisas['partidas']} partida(s) "
+            f"Exclusión de Ingresos por clave SAT: {estadisticas_ing_divisas['partidas']} partida(s) "
             f"con claves {', '.join(CLAVES_DIVISAS_EXCLUIR)}; se excluyeron "
             f"{estadisticas_ing_divisas['facturas_excluidas']} CFDI completos."
         )
         if estadisticas_ing_divisas["partidas_sin_uuid"]:
             st.warning(
                 f"No se pudieron vincular {estadisticas_ing_divisas['partidas_sin_uuid']} "
-                "partida(s) de divisas emitidas por falta de UUID; no se depuraron."
+                f"partida(s) con claves {', '.join(CLAVES_DIVISAS_EXCLUIR)} "
+                "por falta de UUID; no se depuraron."
             )
 
     facturas_egr = None
@@ -163,18 +166,20 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
                 error_productos_egr = str(error)
     if a_fac_egr is not None and a_productos_egr is None:
         st.warning(
-            "No se aplicó la depuración de las claves de divisas en Egresos del "
-            "Dashboard Ejecutivo: falta la base CFDIs Recibidos Productos."
+            f"No se aplicó la depuración de las claves "
+            f"{', '.join(CLAVES_DIVISAS_EXCLUIR)} en Egresos del Dashboard "
+            "Ejecutivo: falta la base CFDIs Recibidos Productos."
         )
     elif error_productos_egr is not None:
         st.error(
             f"'{file_egresos_productos.name}' no tiene la estructura esperada para "
-            f"depurar CFDI de divisas: {error_productos_egr}"
+            f"depurar CFDI con claves {', '.join(CLAVES_DIVISAS_EXCLUIR)}: "
+            f"{error_productos_egr}"
         )
         st.stop()
     if estadisticas_egr_divisas is not None:
         st.caption(
-            f"Filtro de Egresos: {estadisticas_egr_divisas['conceptos']} partida(s) "
+            f"Exclusión de Egresos por clave SAT: {estadisticas_egr_divisas['conceptos']} partida(s) "
             f"con claves {', '.join(CLAVES_DIVISAS_EXCLUIR)}; se excluyeron "
             f"{estadisticas_egr_divisas['cfdis_excluidos']} CFDI completos."
         )
@@ -340,22 +345,30 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
         except (KeyError, ValueError) as e:
             if file_egresos_productos is not None:
                 st.error(f"'{file_egresos_productos.name}' no tiene la estructura esperada para detectar compras "
-                         f"de divisas. {e}")
+                         f"con claves {', '.join(CLAVES_DIVISAS_EXCLUIR)}. {e}")
             else:
                 st.error(f"No se pudo calcular el flujo ejecutivo: {e}")
             st.stop()
         if a_productos_egr is not None:
             divisas = balance["divisas"]
             st.caption(
-                f"Filtro de divisas: {divisas['coincidencias']} concepto(s) con claves "
-                f"{', '.join(CLAVES_DIVISAS_EXCLUIR)} coincidieron exactamente "
-                f"con CFDI por RFC, fecha e importe; se excluyeron {divisas['cfdis_excluidos']} CFDI."
+                f"Cruce de Egresos para claves {', '.join(CLAVES_DIVISAS_EXCLUIR)}: "
+                f"{divisas['coincidencias']} concepto(s) vinculados; se excluyeron "
+                f"{divisas['cfdis_excluidos']} CFDI completos. Sin UUID, se compara "
+                "por fecha e importe."
             )
             if divisas["uuids_divisas"] and not divisas["relacion_pago_disponible"]:
-                st.warning("No se pudieron excluir pagos relacionados con CFDI de divisas: la Base de PAGO no "
-                           "incluye UUID DR o Documento Relacionado.")
+                st.warning(
+                    f"No se pudieron excluir pagos vinculados con CFDI que contienen "
+                    f"las claves {', '.join(CLAVES_DIVISAS_EXCLUIR)}: la Base de PAGO "
+                    "no incluye UUID DR o Documento Relacionado."
+                )
             elif divisas["complementos_excluidos"]:
-                st.caption(f"*Se excluyeron {divisas['complementos_excluidos']} pago(s) relacionado(s) con CFDI de divisas.")
+                st.caption(
+                    f"*Se excluyeron {divisas['complementos_excluidos']} pago(s) "
+                    f"relacionado(s) con CFDI que contienen las claves "
+                    f"{', '.join(CLAVES_DIVISAS_EXCLUIR)}."
+                )
     nombre_cobros, nombre_pagos = "Cobros", "Pagos considerados"
 
     if not balance["disponible"]:
@@ -390,21 +403,78 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
             anual = mensual.groupby(mensual.index.year).agg(
                 Cobros=("Cobros", "sum"), Proveedores=("Pagos", "sum"), Nomina=("Nomina", "sum"),
                 Diferencia=("Balance", "sum"))
-            etiquetas = [str(a) for a in anual.index]
+            etiquetas = []
+            estados_cobertura = []
+            for anio in anual.index:
+                indice_anio = mensual.index.year == int(anio)
+                cobertura_anio = cobertura.loc[indice_anio]
+                meses_sin_datos = 12 - int(indice_anio.sum())
+                meses_parciales = int((~cobertura_anio.all(axis=1)).sum())
+                if int(anio) in anios_ok:
+                    etiquetas.append(str(int(anio)))
+                    estados_cobertura.append("Completa")
+                    continue
+                motivos_parcial = []
+                if meses_sin_datos:
+                    motivos_parcial.append(
+                        f"{meses_sin_datos} mes(es) sin registros en ninguna fuente"
+                    )
+                if meses_parciales:
+                    motivos_parcial.append(
+                        f"{meses_parciales} mes(es) con componente(s) sin registros"
+                    )
+                etiquetas.append(f"{int(anio)}*")
+                estados_cobertura.append("Parcial: " + "; ".join(motivos_parcial))
             fig_cp = _grafica_diferencia_cobros_pagos(
                 etiquetas, anual["Cobros"].tolist(), (anual["Proveedores"] + anual["Nomina"]).tolist(),
-                anual["Diferencia"].tolist(), nombre_cobros, nombre_pagos)
+                anual["Diferencia"].tolist(), nombre_cobros, nombre_pagos,
+                cobertura=estados_cobertura)
             titulo_graf = "Flujo Neto Fiscal por Año"
+            if any(estado.startswith("Parcial") for estado in estados_cobertura):
+                st.caption(
+                    "* Año parcial: hay meses sin registros o al menos un componente "
+                    "(Cobros, Pagos a proveedores o Nómina) sin registros."
+                )
             
             df_pdf_tabla = anual.reset_index().rename(columns={"index": "Año"})
         else:
             meses_ref = pd.period_range(f"{anio_sel}-01", periods=12, freq="M")
             d = datos_anio.reindex(meses_ref)
-            etiquetas = [MESES_ES[p.month - 1] for p in meses_ref]
+            cobertura_meses = cobertura.reindex(meses_ref, fill_value=False)
+            etiquetas = []
+            estados_cobertura = []
+            nombres_componentes = {
+                "Cobros": "Cobros",
+                "Pagos": "Pagos a proveedores",
+                "Nomina": "Nómina",
+            }
+            for periodo in meses_ref:
+                if periodo not in mensual.index:
+                    etiquetas.append(MESES_ES[periodo.month - 1])
+                    estados_cobertura.append("Sin registros en ninguna fuente")
+                    continue
+                faltantes = [
+                    nombres_componentes[columna]
+                    for columna in nombres_componentes
+                    if not bool(cobertura_meses.loc[periodo, columna])
+                ]
+                es_parcial = bool(faltantes)
+                etiquetas.append(
+                    MESES_ES[periodo.month - 1] + ("*" if es_parcial else "")
+                )
+                estados_cobertura.append(
+                    "Parcial: falta registro de " + ", ".join(faltantes)
+                    if es_parcial else "Completa"
+                )
             fig_cp = _grafica_diferencia_cobros_pagos(
                 etiquetas, d["Cobros"].tolist(), (d["Pagos"] + d["Nomina"]).tolist(), d["Balance"].tolist(),
-                nombre_cobros, nombre_pagos)
+                nombre_cobros, nombre_pagos, cobertura=estados_cobertura)
             titulo_graf = f"Flujo Neto Fiscal Mensual Año {anio_sel}"
+            if any(estado.startswith("Parcial") for estado in estados_cobertura):
+                st.caption(
+                    "* Mes parcial: falta registro de Cobros, Pagos a proveedores "
+                    "o Nómina. Los meses sin registros en ninguna fuente no generan barra."
+                )
             
             df_pdf_tabla = d[["Cobros", "Pagos", "Nomina", "Balance"]].reset_index()
             df_pdf_tabla.columns = ["Periodo", "Cobros", "Pagos", "Nómina", "Diferencia"]
@@ -432,9 +502,9 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
     with st.container(key="exec_ciclos_titulo_pdf"):
         st.subheader("3. Ciclos y Estacionalidad Operativa",
                   help=("Analiza el comportamiento estructural del ciclo operativo. En la vista de Líneas, el espacio entre flujos identifica "
-                       "meses con excedentes brutos (ideales para inversión) frente a meses de déficit (que requieren apalancamiento). En la "
-                       "vista de Velas Japonesas, evalúa el riesgo histórico: cuerpos cortos indican alta certeza operativa, mientras que "
-                       "mechas largas alertan sobre extrema volatilidad e incertidumbre en ese mes."))
+                       "meses con excedentes brutos (ideales para inversión) frente a meses de déficit (que requieren apalancamiento). Los "
+                       "marcadores abiertos indican cobertura parcial. En Velas Japonesas, Open, Close, High, Low y el promedio se calculan "
+                       "solo con meses cubiertos: Cobros requiere registros de Cobros y Pagos Totales requiere pagos a proveedores y Nómina."))
   
 
     if not balance["disponible"]:
@@ -479,6 +549,10 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
                     metricas_sel,
                 )
                 render_grafica(fig_ciclos, key="exec_ciclos_lineas")
+                st.caption(
+                    "Los marcadores abiertos indican meses parciales; los meses "
+                    "sin datos y los valores cero no muestran punto."
+                )
             elif not sel_ej:
                 st.info("Selecciona al menos un ejercicio fiscal para mostrar la gráfica.")
             elif not metricas_sel:
@@ -486,6 +560,17 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
         else:
             fig_velas_c = _grafica_velas(ritmo_ohlc["Cobros"], "Cobros", ritmo_promedios["Cobros_Promedio"])
             fig_velas_p = _grafica_velas(ritmo_ohlc["Pagos"], "Pagos Totales", ritmo_promedios["Pagos_Promedio"])
+            st.caption(
+                "Cobros usa meses con registro de Cobros; Pagos Totales usa meses "
+                "con registros de pagos a proveedores y Nómina."
+            )
+            if not flujo_bruto["Cobros_Completo"].any():
+                st.info("No hay meses con registro de Cobros para calcular sus velas o promedio.")
+            if not flujo_bruto["Pagos_Completo"].any():
+                st.info(
+                    "No hay meses con registros de pagos a proveedores y Nómina "
+                    "para calcular las velas o promedio de Pagos Totales."
+                )
             
             st.markdown("**Cobros · Velas por Mes**")
             render_grafica(fig_velas_c, key="exec_velas_cobros")
@@ -1144,14 +1229,23 @@ def _simulador_financiamiento(balance: dict):
 
 def _seccion_divisas(f_productos, f_fix=None, anios=None, pdf_elements=None) -> None:
     """Sección «8. Eficiencia Cambiaria y Operaciones en Divisas» del Dashboard Ejecutivo, 100% automática para cualquier empresa cargada: conceptos de CFDI recibidos con
-    clave 841216 (base de Productos Recibidos, ruteada desde la barra lateral; sin cargadores aquí) frente al tipo de cambio de referencia consultado por `_obtener_fix`
+    claves SAT configuradas (base de Productos Recibidos, ruteada desde la barra lateral; sin cargadores aquí) frente al tipo de cambio de referencia consultado por `_obtener_fix`
     (archivo FIX, Banxico SIE, Frankfurter o Yahoo Finance). El contraste es contra el tipo de cambio del DÍA de la operación (`Fecha de operación`). `anios` es la
     ventana de ejercicios de los CFDI cargados (`anios_5`, p. ej. 2021-2025): operaciones y gráfica quedan dentro de ella (nada de meses posteriores sin facturación).
     Una moneda a la vez (inicia en la de mayor volumen en MXN). Cuatro indicadores limpios, UNA gráfica y dos tablas: A) intermediarios actuales y B) benchmark de mercado."""
-    st.header("8. Eficiencia Cambiaria y Operaciones en Divisas",
-              help=("Compras de divisas (conceptos de CFDI recibidos con clave 841216) comparadas contra el tipo de cambio de referencia del DÍA de la operación (Fecha de "
-                    "operación; último día hábil previo si es inhábil): mide la ejecución spot del banco frente al mercado de ese mismo día. Spread = TC facturado − referencia; "
-                    "sobreprecio = divisa comprada × spread. Estas compras no cuentan como egresos operativos; las comisiones bancarias (84121500) sí."))
+    st.header(
+        "8. Eficiencia Cambiaria y Operaciones en Divisas",
+        help=(
+            f"Este análisis cambiario identifica conceptos cuyas claves SAT "
+            f"comienzan con alguna de estas claves: {', '.join(CLAVES_DIVISAS_EXCLUIR)}. "
+            "La exclusión financiera de Ingresos y Egresos usa la misma lista. "
+            "Las operaciones cambiarias se comparan contra el tipo de cambio de "
+            "referencia del día (último día hábil previo si es inhábil). Spread = "
+            "TC facturado − referencia; sobreprecio = divisa comprada × spread. "
+            "Estas compras no cuentan como egresos operativos; las comisiones "
+            "bancarias (84121500) sí."
+        ),
+    )
     if pdf_elements is not None:
         pdf_elements.append({
             "type": "heading",
@@ -1175,7 +1269,10 @@ def _seccion_divisas(f_productos, f_fix=None, anios=None, pdf_elements=None) -> 
         _pdf_sin_datos(mensaje)
         return
     if ops.empty:
-        mensaje = f"La base «{f_productos.name}» no trae conceptos con la clave {PREFIJO_DIVISAS}… (cambio de divisas)."
+        mensaje = (
+            f"La base «{f_productos.name}» no trae conceptos con claves SAT "
+            f"{', '.join(CLAVES_DIVISAS_EXCLUIR)}."
+        )
         st.info(mensaje)
         _pdf_sin_datos(mensaje)
         return
@@ -1196,7 +1293,11 @@ def _seccion_divisas(f_productos, f_fix=None, anios=None, pdf_elements=None) -> 
     moneda = st.radio("Moneda", monedas, index=moneda_inicial, horizontal=True, key="div_moneda")
     ops_moneda = ops[ops["Divisa"].eq(moneda)]
     if ops_moneda.empty:
-        mensaje = f"No se identificaron operaciones {moneda} en los conceptos 841216. Revisa si la descripción, unidad o moneda del producto indica {moneda}."
+        mensaje = (
+            f"No se identificaron operaciones {moneda} entre los conceptos con "
+            f"claves SAT {', '.join(CLAVES_DIVISAS_EXCLUIR)}. Revisa si la descripción, "
+            f"unidad o moneda del producto indica {moneda}."
+        )
         st.info(mensaje)
         _pdf_sin_datos(mensaje)
         return
@@ -1206,7 +1307,7 @@ def _seccion_divisas(f_productos, f_fix=None, anios=None, pdf_elements=None) -> 
     nd = "No disponible"
     st.markdown(_html_kpis_divisas([
         ("Volumen total operado", f"{k['vol_divisa']:,.2f} {moneda}", f"MXN {k['vol_mxn']:,.2f} · {k['n']} operaciones"),
-        ("TC promedio facturado", f"{k['tc_facturado']:.4f}", f"MXN por {moneda}: lo que pagó según sus facturas  {PREFIJO_DIVISAS}"),
+        ("TC promedio facturado", f"{k['tc_facturado']:.4f}", f"MXN por {moneda}: facturas con claves SAT configuradas"),
         ("TC referencia promedio", f"{k['tc_fix']:.4f}" if hay_fix else nd, "Mercado del día de cada operación (Fecha de operación)" if hay_fix else "Sin conexión a la fuente de mercado"),
         ("Spread promedio y sobreprecio total", f"{k['spread_mxn'] * 100:+.2f} ¢ ({k['spread_pct']:+.2f}%)" if hay_fix else nd,
          f"Sobreprecio total: MXN {k['costo_total']:,.2f}" if hay_fix else "Cantidad × (TC facturado − referencia)")]), unsafe_allow_html=True)
