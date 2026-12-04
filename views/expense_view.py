@@ -18,11 +18,12 @@ from core.loader import (_columnas_archivo,validar_columnas,obtener_anios_analis
 
 from config import (CODIGO_VERSION, COLUMNAS_FACTURAS_EGR_REQUERIDAS,
                     VISTAS_MODULO, AYUDA_TOTAL,NOMBRE_EGR_PUE,
-                    NOMBRE_EGR_PPD,NOMBRE_NOMINA,COLOR_NOMINA,AYUDA_TOP10_ANUAL)
+                    NOMBRE_EGR_PPD,NOMBRE_NOMINA,COLOR_NOMINA,AYUDA_TOP10_ANUAL,
+                    CLAVES_DIVISAS_EXCLUIR)
 
 from core.finance_logic import (facturas_a_mxn,resumen_egresos,ncr_por_año_egresos,diferencia_ppd,
                                 matriz_anual_egresos,_preparar_concentracion,_resumen_nomina_gastos,
-                                excluir_cfdis_divisas,_es_nomina_ingresos)
+                                excluir_cfdis_divisas,excluir_complementos_de_cfdis,_es_nomina_ingresos)
 
 from components.charts import (_fig_egresos_tiempo,_fig_lineas_por_anio,_fig_pie_nomina_gastos,
                                _html_resumen_nomina_gastos,_fig_pie_metodo_pago,
@@ -67,7 +68,10 @@ def modulo_egresos(file_egresos_facturas, file_egresos_pago, file_nomina, anios_
         try:
             productos = cargar_base(
                 file_egresos_productos,
-                columnas_objetivo={"Clave", "RFC Emisor", "Fecha", "Importe"},
+                columnas_objetivo={
+                    "Clave", "Codigo SAT", "UUID CFDI Recibido",
+                    "RFC Emisor", "Fecha", "Importe",
+                },
             )
             facturas, uuids_divisas, estadisticas_divisas = excluir_cfdis_divisas(facturas, productos)
         except (KeyError, ValueError) as e:
@@ -75,8 +79,22 @@ def modulo_egresos(file_egresos_facturas, file_egresos_pago, file_nomina, anios_
                      f"de divisas. {e}")
             st.stop()
         st.caption(
-            f"Filtro de divisas: {estadisticas_divisas['coincidencias']} concepto(s) de 841216 "
-            f"se localizaron de forma exacta con CFDI por RFC, fecha e importe. "
+            f"Filtro de divisas: se excluyeron {estadisticas_divisas['cfdis_excluidos']} CFDI completos "
+            f"con partidas de las claves {', '.join(CLAVES_DIVISAS_EXCLUIR)}."
+        )
+        no_vinculadas = (
+            estadisticas_divisas["sin_coincidencia"]
+            + estadisticas_divisas["ambiguos"]
+        )
+        if no_vinculadas:
+            st.warning(
+                f"No se pudieron vincular {no_vinculadas} partida(s) de divisas "
+                "con un CFDI de forma inequívoca; no se depuraron."
+            )
+    else:
+        st.warning(
+            "No se aplicó la depuración de las claves de divisas en Egresos: "
+            "falta la base CFDIs Recibidos Productos."
         )
     if n_sin_tc:
         st.warning(f"{n_sin_tc} factura(s) recibida(s) en moneda extranjera sin Tipo de Cambio válido se excluyeron: no se pueden convertir a MXN.")
@@ -124,6 +142,20 @@ def modulo_egresos(file_egresos_facturas, file_egresos_pago, file_nomina, anios_
             st.stop()
 
         df_rep = preparar_complementos_egresos(df_rep, col_monto, col_fecha)
+        if uuids_divisas:
+            df_rep, pagos_divisas_excluidos = excluir_complementos_de_cfdis(
+                df_rep, uuids_divisas
+            )
+            if pagos_divisas_excluidos is None:
+                st.error(
+                    "No se pueden excluir los complementos vinculados con CFDI de divisas: "
+                    "la Base de PAGO no incluye UUID DR ni Documento Relacionado."
+                )
+                st.stop()
+            st.caption(
+                f"Se excluyeron {pagos_divisas_excluidos} complemento(s) "
+                "relacionado(s) con los CFDI depurados."
+            )
 
         df_rep_f = df_rep[df_rep["Año"].isin(ejercicios)]
         total_rep = float(df_rep_f["Monto_Num"].sum())

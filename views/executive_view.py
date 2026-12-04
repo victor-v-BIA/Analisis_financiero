@@ -10,19 +10,20 @@ import pandas as pd
 import plotly.express as px
 from core.api_rates import _obtener_fix, cruzar_fix
 from components.pdf_generator import generate_modular_pdf
-from utils import (_nb, _nombre_abreviado, _limpiar_y_formatear, _mxn, _formatear_mxn, _formatear_institucion_rfc)
+from utils import (_nb, _nombre_abreviado, _limpiar_y_formatear, _mxn, _formatear_mxn, _formatear_institucion_rfc, buscar_columna)
 from views.financial_ratios_view import _seccion_razones
 
 from core.loader import (_datos_archivo_cache, anios_5_archivos, _anual_ppd_cache,
                          _balance_cache, _tiempos_cache,_concentracion_cache,
                          _resumen_sf_cache,_res_sf_cache,_operaciones_divisas_cache,
-                         _facturas_cache)
+                         _facturas_cache, _facturas_egresos_cache, leer_archivo)
 
 from config import (CODIGO_VERSION, MESES_ES, VISTAS_CICLOS,
                     METRICAS_VISUALIZAR, PLAZO_DEFECTO_MESES,
                     PLAZO_MIN_MESES, PLAZO_MAX_MESES,
                     MARGEN_COMERCIAL_DEFECTO, TIIE_DEFECTO,
-                    PREFIJO_DIVISAS,PALETA_AZULES_BIA)
+                    PREFIJO_DIVISAS,PALETA_AZULES_BIA,
+                    CLAVES_DIVISAS_EXCLUIR)
 from debug_log import log_df, log_paso
 
 from components.charts import (_grafica_diferencia_anual, _html_detalle_anual, _grafica_diferencia_cobros_pagos,
@@ -34,11 +35,14 @@ from components.charts import (_grafica_diferencia_anual, _html_detalle_anual, _
 from core.finance_logic import ( _tabla_detalle_anual, _anios_cobertura_completa,_flujo_bruto_mensual,
                                 _ohlc_mensual,_promedios_mensuales_historicos,_series_anuales_por_mes,
                                 _tabla_clientes_sin_facturacion,_excedente_homologado,
-                                _escenarios_credito,kpis_divisas, tabla_intermediarios, benchmark_mercado)
+                                _escenarios_credito,kpis_divisas, tabla_intermediarios, benchmark_mercado,
+                                excluir_cfdis_divisas)
+from views.income_view import _excluir_divisas_productos_emitidos
 
 
 def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago, f_nomina,
-                  file_egresos_productos=None, file_fix=None, file_razones=None) -> None:
+                  file_egresos_productos=None, file_fix=None, file_razones=None,
+                  file_ingresos_productos=None) -> None:
     """Dashboard Ejecutivo (Flujo de Efectivo): cruza Ingresos y Egresos para un vistazo de riesgo y viabilidad, antes de entrar
     al detalle operativo de cada módulo."""
 
@@ -62,8 +66,14 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
     a_fac_egr = _nb(f_egresos_fac) if f_egresos_fac is not None else None
     a_pago_egr = _nb(df_pagos_egresos) if df_pagos_egresos is not None else None
     a_nomina = _nb(f_nomina) if f_nomina is not None else None
+    a_productos_egr = (
+        _datos_archivo_cache(file_egresos_productos)
+        if file_egresos_productos is not None else None
+    )
     facturas_ing = None
     error_facturas_ing = None
+    uuids_ing_divisas: set[str] = set()
+    estadisticas_ing_divisas = None
     if a_fac_ing is not None:
         try:
             facturas_ing, _ = _facturas_cache(
@@ -71,6 +81,103 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
             )
         except KeyError as error:
             error_facturas_ing = error.args[0]
+        if facturas_ing is not None and file_ingresos_productos is not None:
+            try:
+                facturas_ing_filtradas, estadisticas_ing = (
+                    _excluir_divisas_productos_emitidos(
+                        facturas_ing, file_ingresos_productos
+                    )
+                )
+                estadisticas_ing_divisas = estadisticas_ing
+                if estadisticas_ing["facturas_excluidas"]:
+                    columna_uuid = buscar_columna(facturas_ing.columns, "UUID")
+                    if columna_uuid is None:
+                        raise KeyError(
+                            "La Facturación Emitida no incluye la columna 'UUID' "
+                            "para excluir los CFDI de divisas."
+                        )
+                    uuid_originales = (
+                        facturas_ing[columna_uuid].fillna("").astype(str)
+                        .str.strip().str.upper()
+                    )
+                    uuid_filtrados = (
+                        facturas_ing_filtradas[columna_uuid].fillna("").astype(str)
+                        .str.strip().str.upper()
+                    )
+                    uuids_ing_divisas = set(uuid_originales) - set(uuid_filtrados)
+                facturas_ing = facturas_ing_filtradas
+            except (KeyError, ValueError) as error:
+                st.error(
+                    f"'{file_ingresos_productos.name}' no tiene la estructura esperada "
+                    f"para depurar CFDI de divisas: {error}"
+                )
+                st.stop()
+    elif file_ingresos_productos is not None:
+        st.warning(
+            "No se aplicó la depuración de las claves de divisas en el Dashboard "
+            "Ejecutivo: falta la Facturación Emitida."
+        )
+    else:
+        st.warning(
+            "No se aplicó la depuración de las claves de divisas en Ingresos del "
+            "Dashboard Ejecutivo: falta la base CFDIs Emitidos Productos."
+        )
+    if estadisticas_ing_divisas is not None:
+        st.caption(
+            f"Filtro de Ingresos: {estadisticas_ing_divisas['partidas']} partida(s) "
+            f"con claves {', '.join(CLAVES_DIVISAS_EXCLUIR)}; se excluyeron "
+            f"{estadisticas_ing_divisas['facturas_excluidas']} CFDI completos."
+        )
+        if estadisticas_ing_divisas["partidas_sin_uuid"]:
+            st.warning(
+                f"No se pudieron vincular {estadisticas_ing_divisas['partidas_sin_uuid']} "
+                "partida(s) de divisas emitidas por falta de UUID; no se depuraron."
+            )
+
+    facturas_egr = None
+    error_facturas_egr = None
+    error_productos_egr = None
+    uuids_egr_divisas: set[str] = set()
+    estadisticas_egr_divisas = None
+    if a_fac_egr is not None:
+        try:
+            facturas_egr, _ = _facturas_egresos_cache(
+                a_fac_egr[0], a_fac_egr[1], CODIGO_VERSION
+            )
+        except KeyError as error:
+            error_facturas_egr = error.args[0]
+        if facturas_egr is not None and a_productos_egr is not None:
+            try:
+                productos_egr = leer_archivo(
+                    a_productos_egr[0],
+                    a_productos_egr[1],
+                    columnas_objetivo={
+                        "Clave", "Codigo SAT", "UUID CFDI Recibido",
+                        "RFC Emisor", "Fecha", "Importe",
+                    },
+                )
+                facturas_egr, uuids_egr_divisas, estadisticas_egr_divisas = excluir_cfdis_divisas(
+                    facturas_egr, productos_egr
+                )
+            except (KeyError, ValueError) as error:
+                error_productos_egr = str(error)
+    if a_fac_egr is not None and a_productos_egr is None:
+        st.warning(
+            "No se aplicó la depuración de las claves de divisas en Egresos del "
+            "Dashboard Ejecutivo: falta la base CFDIs Recibidos Productos."
+        )
+    elif error_productos_egr is not None:
+        st.error(
+            f"'{file_egresos_productos.name}' no tiene la estructura esperada para "
+            f"depurar CFDI de divisas: {error_productos_egr}"
+        )
+        st.stop()
+    if estadisticas_egr_divisas is not None:
+        st.caption(
+            f"Filtro de Egresos: {estadisticas_egr_divisas['conceptos']} partida(s) "
+            f"con claves {', '.join(CLAVES_DIVISAS_EXCLUIR)}; se excluyeron "
+            f"{estadisticas_egr_divisas['cfdis_excluidos']} CFDI completos."
+        )
 
     anios_5 = anios_5_archivos(
         f_ingresos_fac,
@@ -89,6 +196,7 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
             anual_ing, motivo_ing = _anual_ppd_cache(
                 "clientes", a_fac_ing, a_pago_ing, anios_5, CODIGO_VERSION,
                 facturas=facturas_ing,
+                uuids_excluir_divisas=tuple(uuids_ing_divisas),
             )
     else:
         faltantes_ing = [
@@ -108,7 +216,18 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
     inicio_ppd_egresos = perf_counter()
     log_paso("Dashboard Ejecutivo | Inicio de cálculo PPD egresos")
     if a_fac_egr is not None and a_pago_egr is not None:
-        anual_egr, motivo_egr = _anual_ppd_cache("proveedores", a_fac_egr, a_pago_egr, anios_5, CODIGO_VERSION)
+        if error_facturas_egr is not None:
+            anual_egr, motivo_egr = None, error_facturas_egr
+        else:
+            anual_egr, motivo_egr = _anual_ppd_cache(
+                "proveedores",
+                a_fac_egr,
+                a_pago_egr,
+                anios_5,
+                CODIGO_VERSION,
+                facturas=facturas_egr,
+                uuids_excluir_divisas=tuple(uuids_egr_divisas),
+            )
     else:
         faltantes_egr = [
             nombre for nombre, archivo in (
@@ -207,12 +326,17 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
     if faltantes_balance:
         balance = {"disponible": False, "motivos": {"**Archivos faltantes**": ", ".join(faltantes_balance)}}
     else:
-        a_productos = _datos_archivo_cache(file_egresos_productos) if file_egresos_productos is not None else None
+        assert a_fac_ing is not None
+        assert a_pago_ing is not None
+        assert a_fac_egr is not None
+        assert a_pago_egr is not None
+        assert a_nomina is not None
         log_paso("Dashboard Ejecutivo | Antes de cargar las bases del balance")
         try:
             balance = _balance_cache(a_fac_ing, a_pago_ing, a_fac_egr, a_pago_egr, a_nomina,
-                                     a_productos, a_productos, anios_5, CODIGO_VERSION,
-                                     facturas_ing=facturas_ing)
+                                     a_productos_egr, a_productos_egr, anios_5, CODIGO_VERSION,
+                                     facturas_ing=facturas_ing,
+                                     uuids_ing_excluir_divisas=tuple(uuids_ing_divisas))
         except (KeyError, ValueError) as e:
             if file_egresos_productos is not None:
                 st.error(f"'{file_egresos_productos.name}' no tiene la estructura esperada para detectar compras "
@@ -220,10 +344,11 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
             else:
                 st.error(f"No se pudo calcular el flujo ejecutivo: {e}")
             st.stop()
-        if a_productos is not None:
+        if a_productos_egr is not None:
             divisas = balance["divisas"]
             st.caption(
-                f"Filtro de divisas: {divisas['coincidencias']} concepto(s) 841216 coincidieron exactamente "
+                f"Filtro de divisas: {divisas['coincidencias']} concepto(s) con claves "
+                f"{', '.join(CLAVES_DIVISAS_EXCLUIR)} coincidieron exactamente "
                 f"con CFDI por RFC, fecha e importe; se excluyeron {divisas['cfdis_excluidos']} CFDI."
             )
             if divisas["uuids_divisas"] and not divisas["relacion_pago_disponible"]:

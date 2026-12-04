@@ -12,6 +12,7 @@ from core.finance_logic import (
     anual_ppd_clientes,
     facturas_a_mxn,
     excluir_cfdis_divisas,
+    excluir_complementos_de_cfdis,
     excluir_cfdis_divisas_emitidos,
     matriz_anual,
     resumen_mensual,
@@ -152,6 +153,17 @@ class CurrencyConversionTests(unittest.TestCase):
             {"Clave", "RFC Emisor", "Fecha", "Importe"},
         )
 
+    def test_leer_archivo_accepts_tuple_of_named_file_parts(self):
+        grupo = (
+            ("primero.csv", b"UUID,Total\nA,100\n"),
+            ("segundo.csv", b"UUID,Total\nB,200\n"),
+        )
+
+        resultado = leer_archivo("grupo", grupo)
+
+        self.assertEqual(resultado["UUID"].tolist(), ["A", "B"])
+        self.assertEqual(resultado["Total"].tolist(), [100, 200])
+
     def test_income_currency_filter_reads_each_product_part_with_two_columns(self):
         first = pd.DataFrame({
             "UUID CFDI Emitido": ["A"],
@@ -187,10 +199,10 @@ class CurrencyConversionTests(unittest.TestCase):
                 set(llamada.kwargs["columns"]),
                 {"UUID CFDI Emitido", "Clave SAT"},
             )
-        self.assertEqual(resultado["UUID"].tolist(), ["C"])
-        self.assertEqual(estadisticas["partidas"], 3)
+        self.assertEqual(resultado["UUID"].tolist(), ["B", "C"])
+        self.assertEqual(estadisticas["partidas"], 2)
         self.assertEqual(estadisticas["partidas_sin_uuid"], 1)
-        self.assertEqual(estadisticas["facturas_excluidas"], 2)
+        self.assertEqual(estadisticas["facturas_excluidas"], 1)
 
     def test_balance_accepts_preaggregated_pue_without_changing_results(self):
         facturas_ingresos = pd.DataFrame({
@@ -348,6 +360,27 @@ class CurrencyConversionTests(unittest.TestCase):
         self.assertEqual(estadisticas["coincidencias"], 1)
         pd.testing.assert_frame_equal(facturas, facturas_originales)
         pd.testing.assert_frame_equal(productos, productos_originales)
+
+    def test_received_currency_exclusion_uses_only_requested_prefixes_and_uuid(self):
+        uuids = [f"DIVISA-{i}" for i in range(8)]
+        facturas = pd.DataFrame({
+            "UUID": uuids + ["OTRA-CLAVE"],
+            "Total": [100.0] * 9,
+            "Es_NCR": [False] * 9,
+        })
+        productos = pd.DataFrame({
+            "UUID CFDI Recibido": uuids + ["OTRA-CLAVE"],
+            "Clave": [f"841216{i:02d}" for i in range(8)] + ["84121608"],
+        })
+
+        resultado, uuids_excluidos, estadisticas = excluir_cfdis_divisas(
+            facturas, productos
+        )
+
+        self.assertEqual(uuids_excluidos, set(uuids))
+        self.assertEqual(resultado["UUID"].tolist(), ["OTRA-CLAVE"])
+        self.assertEqual(estadisticas["conceptos"], 8)
+        self.assertEqual(estadisticas["cfdis_excluidos"], 8)
 
     def test_upload_scopes_do_not_delete_each_others_files(self):
         class UploadedFile(BytesIO):
@@ -652,6 +685,90 @@ class CurrencyConversionTests(unittest.TestCase):
         self.assertEqual(result["UUID"].tolist(), ["A", "C"])
         self.assertEqual(stats["partidas"], 1)
         self.assertEqual(stats["facturas_excluidas"], 1)
+
+    def test_currency_exclusion_uses_only_the_eight_requested_prefixes(self):
+        claves = [f"841216{i:02d}" for i in range(8)]
+        uuids = [f"DIVISA-{i}" for i in range(8)]
+        facturas = pd.DataFrame({
+            "UUID": uuids + ["OTRA-CLAVE"],
+            "Total": [100.0] * 9,
+            "Es_NCR": [False] * 9,
+        })
+        productos = pd.DataFrame({
+            "UUID CFDI Emitido": uuids + ["OTRA-CLAVE"],
+            "Clave SAT": claves + ["84121608"],
+        })
+
+        resultado, uuids_excluidos, estadisticas = excluir_cfdis_divisas_emitidos(
+            facturas, productos
+        )
+
+        self.assertEqual(uuids_excluidos, set(uuids))
+        self.assertEqual(resultado["UUID"].tolist(), ["OTRA-CLAVE"])
+        self.assertEqual(estadisticas["partidas"], 8)
+        self.assertEqual(estadisticas["facturas_excluidas"], 8)
+
+    def test_linked_payment_complements_are_removed_by_related_invoice_uuid(self):
+        complementos = pd.DataFrame({
+            "UUID DR": ["DIVISA-1", "NORMAL-1", "DIVISA-2"],
+            "Monto MXN": [100.0, 200.0, 300.0],
+        })
+
+        resultado, excluidos = excluir_complementos_de_cfdis(
+            complementos, {"DIVISA-1", "DIVISA-2"}
+        )
+
+        self.assertEqual(resultado["UUID DR"].tolist(), ["NORMAL-1"])
+        self.assertEqual(excluidos, 2)
+
+    def test_issued_product_detail_excludes_every_line_of_currency_invoice(self):
+        headers = pd.DataFrame({
+            "UUID": ["DIVISA", "NORMAL"],
+            "Estatus": ["Activo", "Activo"],
+            "Tipo Documento": ["Factura", "Factura"],
+            "Tipo de Cambio": [1, 1],
+        })
+        products = pd.DataFrame({
+            "UUID CFDI Emitido": ["DIVISA", "DIVISA", "NORMAL"],
+            "Clave": ["10101010", "84121600", "84121608"],
+            "Fecha": ["2025-01-01"] * 3,
+            "Importe": [100, 50, 25],
+            "Descuento": [0, 0, 0],
+            "Moneda": ["MXN"] * 3,
+            "Tipo de Cambio": [1] * 3,
+            "Impuestos Trasladados": [0] * 3,
+            "Impuestos Retenidos": [0] * 3,
+        })
+
+        resultado = emitidos_productos_sat(products, headers)
+
+        self.assertEqual(resultado["UUID"].tolist(), ["NORMAL"])
+        self.assertEqual(resultado["Clase"].tolist(), ["84121608"])
+        self.assertEqual(resultado.attrs["comprobantes_divisas_excluidos"], 1)
+
+    def test_received_product_detail_excludes_every_line_of_currency_invoice(self):
+        headers = pd.DataFrame({
+            "UUID": ["DIVISA", "NORMAL"],
+            "Estatus": ["Activo", "Activo"],
+            "Tipo Documento": ["Factura", "Factura"],
+            "Tipo de Cambio": [1, 1],
+        })
+        products = pd.DataFrame({
+            "UUID CFDI Recibido": ["DIVISA", "DIVISA", "NORMAL"],
+            "Codigo SAT": ["10101010", "84121600", "84121608"],
+            "Fecha": ["2025-01-01"] * 3,
+            "Importe": [100, 50, 25],
+            "Descuento": [0, 0, 0],
+            "Moneda": ["MXN"] * 3,
+            "Tipo de Cambio": [1] * 3,
+            "Impuestos Trasladados": [0] * 3,
+            "Impuestos Retenidos": [0] * 3,
+        })
+
+        resultado = egresos_productos_sat(products, headers)
+
+        self.assertEqual(resultado["UUID"].tolist(), ["NORMAL"])
+        self.assertEqual(resultado["Clase"].tolist(), ["84121608"])
 
     def test_received_products_prefer_header_rate_to_dof(self):
         headers = pd.DataFrame({

@@ -40,7 +40,8 @@ from config import (CODIGO_VERSION, COLS_FACTURAS,
                     COL_FECHA_REP,ANIOS_VENTANA, MES_ABREV, DIAS_GRACIA_PPD,
                     RUTA_ITAEE_DEFAULT, RUTA_INPP_DEFAULT, RUTA_INPC_DEFAULT,
                     PREFIJO_DIVISAS, DIAS_DESFASE_ALERTA, COLUMNAS_OPERACIONES_DIVISAS,COLS_EMITIDOS_PRODUCTOS,
-                    COLS_EMITIDOS_PRODUCTOS_OPC,ETIQUETA_CLAVE_GENERICA,CLASE_GENERICA_SAT)
+                    COLS_EMITIDOS_PRODUCTOS_OPC,ETIQUETA_CLAVE_GENERICA,CLASE_GENERICA_SAT,
+                    CLAVES_DIVISAS_EXCLUIR)
 
 _INTERVALO_LIMPIEZA_TEMPORALES = 900
 _ultima_limpieza_temporales: float | None = None
@@ -430,18 +431,23 @@ def leer_archivo(
     DESCARGA PEREZOSA EXTREMA: Destruye los bytes tras la lectura.
     """
     # 0. MANEJO DE MÚLTIPLES ARCHIVOS (Grupos)
-    if isinstance(contenido, list):
+    if isinstance(contenido, (list, tuple)):
         dfs = []
         for cont in contenido:
-            # Extraemos los bytes de forma segura y perezosa
-            if hasattr(cont, 'descargar'):
-                bytes_data = cont.descargar()
-            elif hasattr(cont, 'getvalue'):
-                bytes_data = cont.getvalue()
+            if isinstance(cont, tuple) and len(cont) == 2 and isinstance(cont[0], str):
+                nombre_archivo, contenido_parte = cont
             else:
-                bytes_data = cont
-                
-            nombre_archivo = cont.name if hasattr(cont, 'name') else nombre
+                nombre_archivo = cont.name if hasattr(cont, "name") else nombre
+                contenido_parte = cont
+
+            # Extraemos los bytes de forma segura y perezosa
+            if hasattr(contenido_parte, "descargar"):
+                bytes_data = contenido_parte.descargar()
+            elif hasattr(contenido_parte, "getvalue"):
+                bytes_data = contenido_parte.getvalue()
+            else:
+                bytes_data = contenido_parte
+
             df_temp = leer_archivo(
                 nombre_archivo,
                 bytes_data,
@@ -1581,6 +1587,7 @@ def _anual_ppd_cache_data(
     anios: tuple,
     version: str,
     _facturas: pd.DataFrame | None,
+    uuids_excluir_divisas: tuple[str, ...],
 ):
     """Sección 1: `anual_ppd_clientes` / `anual_ppd_proveedores` en caché -> (DataFrame | None, motivo | None)."""
     from core.finance_logic import anual_ppd_clientes, anual_ppd_proveedores
@@ -1592,9 +1599,14 @@ def _anual_ppd_cache_data(
                 _ArchivoMem(*_rep),
                 anios,
                 facturas=_facturas,
+                uuids_excluir_divisas=set(uuids_excluir_divisas),
             ), None
         return anual_ppd_proveedores(
-            _ArchivoMem(*_fac), _ArchivoMem(*_rep), anios
+            _ArchivoMem(*_fac),
+            _ArchivoMem(*_rep),
+            anios,
+            facturas=_facturas,
+            uuids_excluir_divisas=set(uuids_excluir_divisas),
         ), None
     except KeyError as e:
         return None, e.args[0]
@@ -1607,10 +1619,18 @@ def _anual_ppd_cache(
     anios: tuple,
     version: str,
     facturas: pd.DataFrame | None = None,
+    uuids_excluir_divisas: tuple[str, ...] = (),
 ):
     archivos, huella_archivos = _preparar_archivos_cache(fac, rep)
     return _anual_ppd_cache_data(
-        lado, archivos[0], archivos[1], huella_archivos, anios, version, facturas
+        lado,
+        archivos[0],
+        archivos[1],
+        huella_archivos,
+        anios,
+        version,
+        facturas,
+        tuple(sorted(uuids_excluir_divisas)),
     )
 
 
@@ -1629,6 +1649,7 @@ def _balance_cache_data(
     anios: tuple,
     version: str,
     _facturas_ing: pd.DataFrame | None,
+    uuids_ing_excluir_divisas: tuple[str, ...],
 ) -> dict:
     """Sección 2: carga de las 5 bases, complementos mensuales (`rep_mensual_*`) y `_balance_documental_mensual`, todo
     en caché (el cambio de radio/selector no recalcula nada)."""
@@ -1660,7 +1681,10 @@ def _balance_cache_data(
         productos = leer_archivo(
             nombre_productos,
             contenido_productos,
-            columnas_objetivo={"Clave", "RFC Emisor", "Fecha", "Importe"},
+            columnas_objetivo={
+                "Clave", "Codigo SAT", "UUID CFDI Recibido",
+                "RFC Emisor", "Fecha", "Importe",
+            },
         )
         log_df(
             f"Dashboard Ejecutivo | Balance mensual | Productos de egresos: {nombre_productos}",
@@ -1677,6 +1701,7 @@ def _balance_cache_data(
         "SubTotal", "Subtotal", "Estatus", "Tipo Documento", "Tipo de documento",
         "Tipo de Comprobante", "Metodo de Pago", "Método de Pago", "Moneda",
         "Tipo de Cambio",
+        "UUID",
     }
     log_paso("Dashboard Ejecutivo | Balance mensual | Lectura mínima de facturas emitidas")
     df_fac_ing = leer_archivo(
@@ -1684,6 +1709,14 @@ def _balance_cache_data(
         columnas_objetivo=columnas_balance_facturas,
     )
     log_df("Dashboard Ejecutivo | Balance mensual | Facturas emitidas mínimas", df_fac_ing)
+    if uuids_ing_excluir_divisas:
+        columna_uuid = buscar_columna(df_fac_ing.columns, "UUID")
+        if columna_uuid is None:
+            raise KeyError("La Facturación Emitida no incluye la columna 'UUID'.")
+        uuid_facturas = (
+            df_fac_ing[columna_uuid].fillna("").astype(str).str.strip().str.upper()
+        )
+        df_fac_ing = df_fac_ing.loc[~uuid_facturas.isin(uuids_ing_excluir_divisas)]
     pue_ing = _valor_mxn_facturas(df_fac_ing, "PUE")
     log_df(
         "Dashboard Ejecutivo | Balance mensual | PUE ingresos agregado",
@@ -1715,7 +1748,13 @@ def _balance_cache_data(
     _liberar_memoria_arrow()
 
     log_paso("Dashboard Ejecutivo | Balance mensual | Inicio de complementos de clientes")
-    rep_ing = rep_mensual_clientes(f_fi, f_pi, anios, facturas=facturas_ing)
+    rep_ing = rep_mensual_clientes(
+        f_fi,
+        f_pi,
+        anios,
+        facturas=facturas_ing,
+        uuids_excluir_divisas=set(uuids_ing_excluir_divisas),
+    )
     log_paso("Dashboard Ejecutivo | Balance mensual | Fin de complementos de clientes")
 
     columnas_pago_egr = {
@@ -1733,6 +1772,10 @@ def _balance_cache_data(
         )
         if columna_relacion is None:
             relacion_pago_disponible = False
+            raise KeyError(
+                "La Base de PAGO de egresos no incluye UUID DR ni Documento Relacionado "
+                "para excluir complementos vinculados con CFDI de divisas."
+            )
         else:
             uuid_relacionados = (
                 df_pago_egr[columna_relacion]
@@ -1764,8 +1807,26 @@ def _balance_cache_data(
             columnas_objetivo={
                 "Fecha de Pago", "Fecha Pago", "Estatus", "Monto MXN",
                 "Saldo Inicial", "Saldo Final",
+                "UUID DR", "Documento Relacionado",
             },
         )
+        if uuids_ing_excluir_divisas:
+            columna_relacion = (
+                buscar_columna(df_pago_ing.columns, "UUID DR")
+                or buscar_columna(df_pago_ing.columns, "Documento Relacionado")
+            )
+            if columna_relacion is None:
+                raise KeyError(
+                    "La Base de PAGO de ingresos no incluye UUID DR ni Documento "
+                    "Relacionado para excluir complementos vinculados con CFDI de divisas."
+                )
+            relacionados = (
+                df_pago_ing[columna_relacion].fillna("").astype(str)
+                .str.strip().str.upper()
+            )
+            df_pago_ing = df_pago_ing.loc[
+                ~relacionados.isin(uuids_ing_excluir_divisas)
+            ]
         log_df(
             "Dashboard Ejecutivo | Balance mensual | Pagos de clientes mínimos para respaldo",
             df_pago_ing,
@@ -1791,7 +1852,6 @@ def _balance_cache_data(
     if estadisticas_divisas is not None:
         balance["divisas"] = {
             **estadisticas_divisas,
-            "cfdis_excluidos": len(uuids_divisas),
             "uuids_divisas": uuids_divisas,
             "complementos_excluidos": pagos_divisas_excluidos,
             "relacion_pago_disponible": relacion_pago_disponible,
@@ -1817,6 +1877,7 @@ def _balance_cache(
     anios: tuple,
     version: str,
     facturas_ing: pd.DataFrame | None = None,
+    uuids_ing_excluir_divisas: tuple[str, ...] = (),
 ) -> dict:
     archivos, huella_archivos = _preparar_archivos_cache(
         fac_ing, pago_ing, fac_egr, pago_egr, nomina, productos
@@ -1832,6 +1893,7 @@ def _balance_cache(
         anios,
         version,
         facturas_ing,
+        tuple(sorted(uuids_ing_excluir_divisas)),
     )
 
 
@@ -2544,7 +2606,17 @@ def emitidos_productos_sat(
         "filas_ncr_excluidas": int((tiene_cruce & ~tipo_valido).sum()),
         "filas_cancelados_excluidas": int((tiene_cruce & ~estatus_valido).sum()),
         "filas_descartadas": int((~admisibles).sum()),
+        "filas_divisas_excluidas": 0,
+        "comprobantes_divisas_excluidos": 0,
     }
+    claves_base = _normalizar_clave_sat(base["Clave"])
+    claves_divisas_base = claves_base.str.startswith(
+        CLAVES_DIVISAS_EXCLUIR, na=False
+    )
+    uuids_divisas_base = set(base.loc[claves_divisas_base, "UUID"])
+    uuids_divisas_base.discard("")
+    atributos_cruce["filas_divisas_excluidas"] = int(claves_divisas_base.sum())
+    atributos_cruce["comprobantes_divisas_excluidos"] = len(uuids_divisas_base)
     if incluir_detalle:
         sin_cruce = base.loc[~tiene_cruce]
         columnas_detalle = [
@@ -2561,6 +2633,13 @@ def emitidos_productos_sat(
         )
         atributos_cruce["detalle_partidas_sin_cruce"] = detalle_sin_cruce
     d = base.loc[admisibles].copy()
+    if not d.empty:
+        d["Clave"] = _normalizar_clave_sat(d["Clave"])
+        claves_divisas = d["Clave"].str.startswith(
+            CLAVES_DIVISAS_EXCLUIR, na=False
+        )
+        excluidas_divisas = claves_divisas | d["UUID"].isin(uuids_divisas_base)
+        d = d.loc[~excluidas_divisas].copy()
     if d.empty:
         d.attrs.update({
             **atributos_cruce,
@@ -2934,7 +3013,9 @@ def egresos_productos_sat(
     clave_producto = _normalizar_uuid_clase_sat(
         df[uuid_col] if uuid_col is not None else pd.Series("", index=indice)
     ).reset_index(drop=True)
-    excluidas_divisas = base["Clave"].str.startswith("841216", na=False)
+    claves_divisas = base["Clave"].str.startswith(
+        CLAVES_DIVISAS_EXCLUIR, na=False
+    )
 
     encabezados = pd.DataFrame({
         "UUID": _normalizar_uuid_clase_sat(
@@ -2966,6 +3047,9 @@ def egresos_productos_sat(
         base["UUID"] = clave_producto
         base["_TieneCruce"] = base["UUID"].isin(encabezados_por_uuid.index)
         base["Documento_ID"] = base["UUID"].where(base["UUID"].ne(""), "")
+        uuids_divisas = set(base.loc[claves_divisas, "UUID"])
+        uuids_divisas.discard("")
+        excluidas_divisas = claves_divisas | base["UUID"].isin(uuids_divisas)
         for nombre in ("Estatus", "Tipo Documento"):
             base[nombre] = base["UUID"].map(encabezados_por_uuid[nombre])
         base["Tipo_Cambio_Encabezado"] = base["UUID"].map(
@@ -3043,6 +3127,8 @@ def egresos_productos_sat(
         block_ids = block_ids + block_id_offset
         base["Block_ID"] = block_ids
         base["Documento_ID"] = "BLOCK-" + block_ids.astype(str)
+        documentos_divisas = set(base.loc[claves_divisas, "Documento_ID"])
+        excluidas_divisas = base["Documento_ID"].isin(documentos_divisas)
         base["ImpLocalTras_Dedup"] = base["ImpLocalTras_Original"].where(
             empieza_bloque, 0.0
         )
@@ -3300,6 +3386,7 @@ _COLUMNAS_ENCABEZADOS_PARTIDA = (
 _ATRIBUTOS_RESUMEN_EMITIDOS = (
     "filas_sin_cruce", "filas_ncr_excluidas", "filas_cancelados_excluidas",
     "filas_descartadas", "filas_sin_tipo_cambio", "filas_tc_dof",
+    "filas_divisas_excluidas", "comprobantes_divisas_excluidos",
 )
 _ATRIBUTOS_RESUMEN_EGRESOS = (
     "filas_divisas_excluidas", "comprobantes_divisas_excluidos",
@@ -3606,8 +3693,12 @@ def _emitidos_productos_parquet(
             "AND NOT (isfinite(h.tc_header) AND h.tc_header > 0) "
             "AND isfinite(p.tc_dof) AND p.tc_dof > 0"
         )
+        filtro_claves_divisas_sql = " OR ".join(
+            f"starts_with(clase, '{clave}')"
+            for clave in CLAVES_DIVISAS_EXCLUIR
+        )
         consulta_base = f"""
-            WITH p AS (
+            WITH p_raw AS (
                 SELECT
                     {p_uuid_sql} AS uuid,
                     {p_clave_sql} AS clase,
@@ -3624,6 +3715,16 @@ def _emitidos_productos_parquet(
                     {_orden_archivo_sql(rutas_productos)} AS archivo_orden,
                     file_row_number AS fila_orden
                 FROM {parquet_scan_sql(include_file_order=True)}
+            ),
+            p AS (
+                SELECT *,
+                    ({filtro_claves_divisas_sql}) AS es_clave_divisa,
+                    CASE WHEN uuid <> '' THEN
+                        max(CASE WHEN ({filtro_claves_divisas_sql})
+                            THEN 1 ELSE 0 END) OVER (PARTITION BY uuid) > 0
+                        ELSE ({filtro_claves_divisas_sql})
+                    END AS documento_divisa
+                FROM p_raw
             ),
             h_raw AS (
                 SELECT
@@ -3673,6 +3774,7 @@ def _emitidos_productos_parquet(
                     AND importe IS NOT NULL AND isfinite(importe)
                     AND regexp_matches(clase, '^[0-9]{{8}}$')
                     AND factor IS NOT NULL AND isfinite(factor)
+                    AND NOT documento_divisa
             ),
             validos AS (
                 SELECT
@@ -3709,6 +3811,9 @@ def _emitidos_productos_parquet(
             consulta_base
             + """
             SELECT
+                count(*) FILTER (WHERE es_clave_divisa) AS filas_divisas,
+                count(DISTINCT CASE WHEN documento_divisa AND uuid <> ''
+                    THEN uuid END) AS comprobantes_divisas,
                 count(*) FILTER (WHERE NOT tiene_cruce) AS filas_sin_cruce,
                 count(*) FILTER (WHERE tiene_cruce AND NOT tipo_valido)
                     AS filas_ncr_excluidas,
@@ -3744,11 +3849,13 @@ def _emitidos_productos_parquet(
         filas["Clase"] = filas["Clase"].astype("category")
         filas = filas.loc[:, columnas]
     filas.attrs.update({
-        "filas_sin_cruce": int(metricas[0]),
-        "filas_ncr_excluidas": int(metricas[1]),
-        "filas_cancelados_excluidas": int(metricas[2]),
-        "filas_descartadas": int(metricas[4]),
-        "filas_sin_tipo_cambio": int(metricas[3]),
+        "filas_divisas_excluidas": int(metricas[0]),
+        "comprobantes_divisas_excluidos": int(metricas[1]),
+        "filas_sin_cruce": int(metricas[2]),
+        "filas_ncr_excluidas": int(metricas[3]),
+        "filas_cancelados_excluidas": int(metricas[4]),
+        "filas_descartadas": int(metricas[6]),
+        "filas_sin_tipo_cambio": int(metricas[5]),
         "filas_tc_dof": int(filas_tc_dof),
     })
     log_paso("Barrido y Visoría | Productos emitidos procesados | Motor DuckDB")
@@ -3905,6 +4012,10 @@ def _egresos_productos_parquet(
             "AND NOT (isfinite(h.tc_header) AND h.tc_header > 0) "
             "AND isfinite(p.tc_dof) AND p.tc_dof > 0"
         )
+        filtro_claves_divisas_sql = " OR ".join(
+            f"starts_with(clase, '{clave}')"
+            for clave in CLAVES_DIVISAS_EXCLUIR
+        )
         consulta_base = f"""
             WITH p AS (
                 SELECT
@@ -3946,7 +4057,12 @@ def _egresos_productos_parquet(
             ),
             p_local AS (
                 SELECT *,
-                    starts_with(clase, '841216') AS es_divisa
+                    ({filtro_claves_divisas_sql}) AS es_clave_divisa,
+                    CASE WHEN uuid <> '' THEN
+                        max(CASE WHEN ({filtro_claves_divisas_sql})
+                            THEN 1 ELSE 0 END) OVER (PARTITION BY uuid) > 0
+                        ELSE ({filtro_claves_divisas_sql})
+                    END AS documento_divisa
                 FROM p
             ),
             locales_rankeados AS (
@@ -3954,11 +4070,11 @@ def _egresos_productos_parquet(
                     row_number() OVER (
                         PARTITION BY uuid ORDER BY archivo_orden, fila_orden
                     ) AS orden_local
-                FROM p
+                FROM p_local
                 WHERE regexp_matches(clase, '^[0-9]{{8}}$')
                     AND fecha IS NOT NULL
                     AND importe IS NOT NULL AND isfinite(importe)
-                    AND NOT starts_with(clase, '841216')
+                    AND NOT documento_divisa
                     AND uuid <> ''
             ),
             cruzado AS (
@@ -4022,7 +4138,7 @@ def _egresos_productos_parquet(
                         AS impuestos_ret_mxn,
                     usa_tc_dof
                 FROM preparados
-                WHERE documento_admisible AND NOT es_divisa AND base_valida
+                WHERE documento_admisible AND NOT documento_divisa AND base_valida
             )
         """
         parametros = [rutas_productos, rutas_encabezados]
@@ -4047,7 +4163,7 @@ def _egresos_productos_parquet(
             consulta_base
             + """
             SELECT
-                count(*) FILTER (WHERE es_divisa) AS filas_divisas,
+                count(*) FILTER (WHERE es_clave_divisa) AS filas_divisas,
                 count(*) FILTER (WHERE tiene_cruce AND es_ncr)
                     AS filas_ncr,
                 count(DISTINCT CASE WHEN tiene_cruce AND es_ncr AND documento_valido
@@ -4059,18 +4175,18 @@ def _egresos_productos_parquet(
                 count(DISTINCT CASE WHEN NOT tiene_cruce AND documento_valido
                     THEN uuid END) AS comprobantes_sin_cruce,
                 count(*) FILTER (
-                    WHERE documento_admisible AND NOT es_divisa AND factor IS NULL
+                    WHERE documento_admisible AND NOT documento_divisa AND factor IS NULL
                 ) AS filas_sin_tc,
                 count(*) FILTER (
-                    WHERE documento_admisible AND NOT es_divisa
+                    WHERE documento_admisible AND NOT documento_divisa
                         AND base_valida AND usa_tc_dof
                 ) AS filas_tc_dof,
                 count(*) FILTER (
-                    WHERE documento_admisible AND NOT es_divisa
+                    WHERE documento_admisible AND NOT documento_divisa
                         AND factor IS NOT NULL AND isfinite(factor)
                         AND NOT base_valida
                 ) AS filas_descartadas,
-                count(DISTINCT CASE WHEN es_divisa AND documento_valido
+                count(DISTINCT CASE WHEN documento_divisa AND documento_valido
                     THEN uuid END) AS comprobantes_divisas
             FROM preparados
             """,

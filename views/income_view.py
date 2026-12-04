@@ -33,10 +33,11 @@ from core.duckdb_engine import (
 
 from config import (CODIGO_VERSION, REP_VACIO, VISTAS_MODULO, NOMBRE_FECHA,
                     AYUDA_TOTAL, CSS_VISTA_ECONOMICA, ETIQUETA_SELECTOR_SERIE,
-                    MENSAJE_CARGA_ECONOMICA, AYUDA_TOP10_ANUAL, ESTADOS_INEGI)
+                    MENSAJE_CARGA_ECONOMICA, AYUDA_TOP10_ANUAL, ESTADOS_INEGI,
+                    CLAVES_DIVISAS_EXCLUIR)
 
 from core.finance_logic import (resumen_mensual, ncr_por_año, complementos_vigentes,
-                                _total_facturado_ppd_vigente, diferencia_ppd,
+                                excluir_complementos_de_cfdis, diferencia_ppd,
                                 matriz_anual, _preparar_concentracion, _pagos_por_factura,
                                 _anio_base, _rebase, _desglose_cobros,_resumen_metodo_cobro_global,
                                 _resumen_metodo_cobro, facturas_a_mxn,_nomina_ingresos_mensual_mxn)
@@ -61,6 +62,9 @@ def _uuids_divisas_emitidos_parquet_cache(
                 "Faltan columnas requeridas en el archivo de productos emitidos: "
                 "Clave SAT o Clave, UUID CFDI Emitido."
             )
+        filtro_claves = " OR ".join(
+            f"starts_with(clave, '{clave}')" for clave in CLAVES_DIVISAS_EXCLUIR
+        )
         consulta = f"""
             WITH productos AS (
                 SELECT
@@ -71,9 +75,9 @@ def _uuids_divisas_emitidos_parquet_cache(
                 FROM {parquet_scan_sql()}
             )
             SELECT
-                count(*) FILTER (WHERE starts_with(clave, '841216')),
+                count(*) FILTER (WHERE {filtro_claves}),
                 count(*) FILTER (
-                    WHERE starts_with(clave, '841216')
+                    WHERE ({filtro_claves})
                         AND uuid IN ('', 'NAN', 'NONE', '<NA>')
                 )
             FROM productos
@@ -91,7 +95,7 @@ def _uuids_divisas_emitidos_parquet_cache(
                 )
                 SELECT DISTINCT uuid
                 FROM productos
-                WHERE starts_with(clave, '841216')
+                WHERE ({filtro_claves})
                     AND uuid NOT IN ('', 'NAN', 'NONE', '<NA>')
             """,
             [rutas],
@@ -103,14 +107,7 @@ def _excluir_divisas_productos_emitidos(
     facturas: pd.DataFrame, archivo_productos
 ) -> tuple[pd.DataFrame, dict[str, int]]:
     nombre, contenido = _nb(archivo_productos)
-    if (
-        isinstance(contenido, (list, tuple))
-        and contenido
-        and all(isinstance(parte, (list, tuple)) and len(parte) == 2 for parte in contenido)
-    ):
-        partes = contenido
-    else:
-        partes = ((nombre, contenido),)
+    partes = _partes_archivo_clase_sat(nombre, contenido)
 
     uuids_divisas: set[str] = set()
     cantidad_partidas = 0
@@ -171,7 +168,9 @@ def _excluir_divisas_productos_emitidos(
             .str.strip()
             .str.replace(r"\.0$", "", regex=True)
         )
-        partidas = productos.loc[claves.str.startswith("841216", na=False)]
+        partidas = productos.loc[
+            claves.str.startswith(CLAVES_DIVISAS_EXCLUIR, na=False)
+        ]
         cantidad_partidas += len(partidas)
         uuids = (
             partidas[columna_uuid]
@@ -413,6 +412,54 @@ def modulo_ingresos(file_ingresos_facturas, file_ingresos_pago, anios_5=None,
         for msg in errores:
             st.error(msg)
         return
+    uuids_divisas_emitidos: set[str] = set()
+    if file_ingresos_productos is not None:
+        try:
+            uuids_antes = set(
+                facturas["UUID"].fillna("").astype(str).str.strip().str.upper()
+            )
+            facturas, estadisticas_divisas = _excluir_divisas_productos_emitidos(
+                facturas, file_ingresos_productos
+            )
+            uuids_despues = set(
+                facturas["UUID"].fillna("").astype(str).str.strip().str.upper()
+            )
+            uuids_divisas_emitidos = uuids_antes - uuids_despues
+            if uuids_divisas_emitidos and file_ingresos_pago is not None:
+                rep_total, pagos_divisas_excluidos = excluir_complementos_de_cfdis(
+                    rep_total, uuids_divisas_emitidos
+                )
+                if pagos_divisas_excluidos is None:
+                    st.error(
+                        "No se pueden excluir los complementos vinculados con CFDI de divisas: "
+                        "la Base de PAGO no incluye UUID DR ni Documento Relacionado."
+                    )
+                    return
+                st.caption(
+                    f"Se excluyeron {pagos_divisas_excluidos} complemento(s) "
+                    "relacionado(s) con los CFDI depurados."
+                )
+            st.caption(
+                f"Depuración de divisas: se excluyeron "
+                f"{estadisticas_divisas['facturas_excluidas']:,} CFDI completos "
+                f"con partidas de las claves {', '.join(CLAVES_DIVISAS_EXCLUIR)}."
+            )
+            if estadisticas_divisas["partidas_sin_uuid"]:
+                st.warning(
+                    f"{estadisticas_divisas['partidas_sin_uuid']:,} partida(s) con claves de divisas "
+                    "no tenían UUID CFDI Emitido y no pudieron depurarse."
+                )
+        except (KeyError, ValueError) as exc:
+            st.error(
+                f"No se pudieron depurar las operaciones de divisas de "
+                f"«{file_ingresos_productos.name}»: {exc}"
+            )
+            return
+    else:
+        st.warning(
+            "No se aplicó la depuración de las claves de divisas en Ingresos: "
+            "falta la base CFDIs Emitidos Productos."
+        )
     if facturas.empty:
         st.warning("No quedaron facturas tras aplicar los filtros (Estatus 'Activo', Tipo 'Factura' y la "
                    f"ventana de análisis {anios_5[0] if anios_5 else ''}–{anios_5[-1] if anios_5 else ''}).")
@@ -478,7 +525,12 @@ def modulo_ingresos(file_ingresos_facturas, file_ingresos_pago, anios_5=None,
 
     if complementos_disponibles:
         try:
-            total_ppd_facturado = _total_facturado_ppd_vigente(cargar_base(file_ingresos_facturas))
+            total_ppd_facturado = float(
+                facturas.loc[
+                    ~facturas["Es_NCR"] & (facturas["Metodo_Pago"] == "PPD"),
+                    "Total",
+                ].sum()
+            )
             total_cobrado_rep = complementos_vigentes(rep_total)
             saldo_ppd_macro = dinero(diferencia_ppd(total_ppd_facturado, total_cobrado_rep))
         except KeyError:
@@ -604,7 +656,6 @@ def modulo_ingresos(file_ingresos_facturas, file_ingresos_pago, anios_5=None,
         _vista_economica(
             "ingresos", file_ingresos_facturas, file_egresos_facturas,
             ejercicios, anios_5, pdf_elements, ingresos_facturas=facturas,
-            file_ingresos_productos=file_ingresos_productos,
         )
         return
 
@@ -661,8 +712,7 @@ def modulo_ingresos(file_ingresos_facturas, file_ingresos_pago, anios_5=None,
 
 def _vista_economica(lado: str, f_ingresos_fac, f_egresos_fac, ejercicios, anios_5, pdf_elements: list,
                      egresos_facturas: pd.DataFrame | None = None,
-                     ingresos_facturas: pd.DataFrame | None = None,
-                     file_ingresos_productos=None) -> None:
+                     ingresos_facturas: pd.DataFrame | None = None) -> None:
     st.markdown(CSS_VISTA_ECONOMICA, unsafe_allow_html=True)
     if f_ingresos_fac is None or f_egresos_fac is None:
         st.info("La Vista Económica compara Ingresos contra Gastos: carga también la Facturación "
@@ -695,32 +745,6 @@ def _vista_economica(lado: str, f_ingresos_fac, f_egresos_fac, ejercicios, anios
 
     if lado == "ingresos" and ingresos_facturas is not None:
         facturas_ingresos = ingresos_facturas
-        if file_ingresos_productos is not None:
-            try:
-                facturas_ingresos, estadisticas_divisas = _excluir_divisas_productos_emitidos(
-                    facturas_ingresos, file_ingresos_productos
-                )
-            except (KeyError, ValueError) as exc:
-                st.error(
-                    f"No se pudieron excluir las operaciones de divisas de "
-                    f"«{file_ingresos_productos.name}»: {exc}"
-                )
-                return
-            st.caption(
-                f"*Filtro de divisas: se excluyeron "
-                f"{estadisticas_divisas['facturas_excluidas']:,} factura(s) emitida(s) "
-                f"asociada(s) a {estadisticas_divisas['partidas']:,} partida(s) 841216."
-            )
-            if estadisticas_divisas["partidas_sin_uuid"]:
-                st.warning(
-                    f"{estadisticas_divisas['partidas_sin_uuid']:,} partida(s) 841216 "
-                    "no tenían UUID CFDI Emitido y no pudieron cruzarse."
-                )
-        else:
-            st.warning(
-                "No se puede filtrar la clave SAT 841216 de Ingresos porque falta "
-                "la base CFDIs Emitidos Productos."
-            )
         facturas_ingresos = facturas_ingresos[~facturas_ingresos["Es_NCR"]]
         totales_ingresos = facturas_ingresos.groupby(
             facturas_ingresos["Fecha"].dt.year

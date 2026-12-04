@@ -208,6 +208,38 @@ class DuckDBParityTests(unittest.TestCase):
             "facturas_excluidas": 1,
         })
 
+    def test_income_currency_exclusion_handles_uploaded_file_groups(self):
+        invoices = pd.DataFrame({"UUID": ["A", "B"]})
+        first = self.parquet_ref(
+            "income-group-1.parquet",
+            pd.DataFrame({
+                "UUID CFDI Emitido": ["A"],
+                "Clave SAT": ["84121600"],
+            }),
+        )
+        second = self.parquet_ref(
+            "income-group-2.parquet",
+            pd.DataFrame({
+                "UUID CFDI Emitido": ["B"],
+                "Clave SAT": ["10101010"],
+            }),
+        )
+        archivo_grupo = _ArchivoMem(
+            "productos-grupo",
+            [
+                _ArchivoMem(first.path.name, first),
+                _ArchivoMem(second.path.name, second),
+            ],
+        )
+
+        resultado, stats = _excluir_divisas_productos_emitidos(
+            invoices, archivo_grupo
+        )
+
+        self.assertEqual(resultado["UUID"].tolist(), ["B"])
+        self.assertEqual(stats["partidas"], 1)
+        self.assertEqual(stats["facturas_excluidas"], 1)
+
     def test_product_summary_routes_xlsx_and_csv_to_pandas(self):
         products = pd.DataFrame({
             "UUID CFDI Emitido": ["A"],

@@ -5,7 +5,7 @@ matrices anuales, cruces PPD, plazos y cálculos de dictamen.'''
 
 import pandas as pd
 import numpy as np
-from config import (RFC_GENERICOS )
+from config import (RFC_GENERICOS, CLAVES_DIVISAS_EXCLUIR)
 from config import (CODIGO_VERSION, DIAS_GRACIA_PPD, MESES_ES, COLUMNAS_DETALLE_ANUAL
                     ,PERIODOS_EVALUACION,MARGEN_SEGURIDAD_PCT,TASA_REFERENCIA_ANUAL
                     ,BANDAS_DICTAMEN,PESOS_INDICE,REGLAS_INDICE,MIN_MESES_MARGEN,
@@ -174,29 +174,57 @@ def ncr_por_año_egresos(fac: pd.DataFrame) -> pd.DataFrame:
 
 
 def excluir_cfdis_divisas(facturas: pd.DataFrame, productos: pd.DataFrame) -> tuple[pd.DataFrame, set[str], dict[str, int]]:
-    """Excluye CFDI que coinciden sin ambigüedad con conceptos de compra de divisas.
+    """Excluye CFDI completos que contienen partidas de las claves de divisas configuradas.
 
-    El archivo de productos no tiene UUID, por lo que la relación se limita a RFC emisor, fecha e importe
-    exacto al centavo. Solo se aceptan grupos donde el número de conceptos y CFDI coincidentes es el mismo.
+    Si los productos incluyen UUID CFDI Recibido, se usa esa relación directa. En bases sin UUID
+    se conserva el cruce conservador por RFC emisor, fecha e importe exacto al centavo.
     """
     columnas = {
-        "Clave": buscar_columna(productos.columns, "Clave"),
+        "Clave": buscar_columna(productos.columns, "Clave")
+        or buscar_columna(productos.columns, "Codigo SAT"),
         "RFC Emisor": buscar_columna(productos.columns, "RFC Emisor"),
         "Fecha": buscar_columna(productos.columns, "Fecha"),
         "Importe": buscar_columna(productos.columns, "Importe"),
     }
-    faltantes = [nombre for nombre, columna in columnas.items() if columna is None]
+    columna_uuid = buscar_columna(productos.columns, "UUID CFDI Recibido")
+    requeridas = (
+        {"Clave": columnas["Clave"], "UUID CFDI Recibido": columna_uuid}
+        if columna_uuid is not None
+        else columnas
+    )
+    faltantes = [nombre for nombre, columna in requeridas.items() if columna is None]
     if faltantes:
         raise ValueError(f"Faltan columnas requeridas en el archivo de productos: {faltantes}")
 
     clave = (productos[columnas["Clave"]].fillna("").astype(str).str.strip()
              .str.replace(r"\.0$", "", regex=True))
-    
-    # Clave que hace refrencia al cambio de divisas y servicios
-    filas = productos.loc[clave.str.startswith("841216", na=False)]
-    estadisticas = {"conceptos": len(filas), "coincidencias": 0, "sin_coincidencia": 0, "ambiguos": 0}
+    filas = productos.loc[clave.str.startswith(CLAVES_DIVISAS_EXCLUIR, na=False)]
+    estadisticas = {
+        "conceptos": len(filas),
+        "coincidencias": 0,
+        "sin_coincidencia": 0,
+        "ambiguos": 0,
+        "cfdis_excluidos": 0,
+    }
     if filas.empty:
         return facturas.copy(), set(), estadisticas
+
+    if columna_uuid is not None:
+        uuids = (
+            filas[columna_uuid].fillna("").astype(str).str.strip().str.upper()
+        )
+        uuids = uuids[~uuids.isin({"", "NAN", "NONE", "<NA>"})]
+        candidatos = set(
+            facturas["UUID"].fillna("").astype(str).str.strip().str.upper()
+        )
+        excluir = set(uuids) & candidatos
+        estadisticas["coincidencias"] = int(uuids.isin(candidatos).sum())
+        estadisticas["sin_coincidencia"] = int(len(filas) - estadisticas["coincidencias"])
+        estadisticas["cfdis_excluidos"] = len(excluir)
+        resultado = facturas.loc[
+            ~facturas["UUID"].fillna("").astype(str).str.strip().str.upper().isin(excluir)
+        ].copy()
+        return resultado, excluir, estadisticas
 
     conceptos = pd.DataFrame({
         "_RFC": filas[columnas["RFC Emisor"]].fillna("").astype(str).str.strip().str.upper(),
@@ -237,6 +265,7 @@ def excluir_cfdis_divisas(facturas: pd.DataFrame, productos: pd.DataFrame) -> tu
         estadisticas["coincidencias"] = len(conceptos_exactos)
     else:
         excluir = set()
+    estadisticas["cfdis_excluidos"] = len(excluir)
 
     resultado = facturas.loc[
         ~facturas["UUID"].fillna("").astype(str).str.strip().str.upper().isin(excluir)
@@ -247,7 +276,7 @@ def excluir_cfdis_divisas(facturas: pd.DataFrame, productos: pd.DataFrame) -> tu
 def excluir_cfdis_divisas_emitidos(
     facturas: pd.DataFrame, productos: pd.DataFrame
 ) -> tuple[pd.DataFrame, set[str], dict[str, int]]:
-    """Excluye de ingresos las facturas enlazadas por UUID con partidas SAT 841216."""
+    """Excluye facturas enlazadas por UUID con alguna clave de divisas configurada."""
     columna_clave = (
         buscar_columna(productos.columns, "Clave SAT")
         or buscar_columna(productos.columns, "Clave")
@@ -269,7 +298,7 @@ def excluir_cfdis_divisas_emitidos(
         productos[columna_clave].fillna("").astype(str).str.strip()
         .str.replace(r"\.0$", "", regex=True)
     )
-    partidas_divisas = productos.loc[claves.str.startswith("841216", na=False)]
+    partidas_divisas = productos.loc[claves.str.startswith(CLAVES_DIVISAS_EXCLUIR, na=False)]
     uuids_productos = (
         partidas_divisas[columna_uuid].fillna("").astype(str).str.strip().str.upper()
     )
@@ -1284,7 +1313,11 @@ def _armar_anual_ppd(facturacion: pd.Series, complementos: pd.Series) -> pd.Data
 
 
 def anual_ppd_clientes(
-    f_fac, f_rep, anios=None, facturas: pd.DataFrame | None = None
+    f_fac,
+    f_rep,
+    anios=None,
+    facturas: pd.DataFrame | None = None,
+    uuids_excluir_divisas: set[str] | None = None,
 ) -> pd.DataFrame:
     """Facturación PPD vs. Complementos por año -Clientes-, con los MISMOS pasos que `modulo_ingresos()` (sin
     filtros de ejercicio, o sea todos los años de las facturas): `_facturas_cache` + `excluir_años_incompletos`,
@@ -1301,6 +1334,15 @@ def anual_ppd_clientes(
     log_paso("PPD ingresos | Inicio de lectura de complementos")
     rep_total, _ = _complementos_cache(f_rep.name, f_rep.getvalue(), CODIGO_VERSION)
     log_df("PPD ingresos | Complementos normalizados", rep_total)
+    if uuids_excluir_divisas:
+        rep_total, pagos_excluidos = excluir_complementos_de_cfdis(
+            rep_total, uuids_excluir_divisas
+        )
+        if pagos_excluidos is None:
+            raise KeyError(
+                "Los complementos de ingresos no incluyen UUID_DR para excluir pagos "
+                "relacionados con CFDI de divisas."
+            )
     rep_total, _ = excluir_años_incompletos(rep_total, "Fecha_Cobro", "Complementos de pago", anios)
     log_paso("PPD ingresos | Fin de lectura y filtro de complementos")
     if facturas.empty:
@@ -1313,11 +1355,18 @@ def anual_ppd_clientes(
         m["\xa0\xa0\xa0\xa0Facturación PPD"], m["Complementos de Pago Emitidos"])
 
 
-def anual_ppd_proveedores(f_fac, f_rep, anios=None) -> pd.DataFrame:
+def anual_ppd_proveedores(
+    f_fac,
+    f_rep,
+    anios=None,
+    facturas: pd.DataFrame | None = None,
+    uuids_excluir_divisas: set[str] | None = None,
+) -> pd.DataFrame:
     """Igual que `anual_ppd_clientes` para Egresos, con los MISMOS pasos que `modulo_egresos()`:
     `_facturas_egresos_cache` + `excluir_años_incompletos`, `preparar_complementos_egresos` (Monto MXN por su
     propia fecha: Fecha Pago) y `matriz_anual_egresos`."""
-    facturas, _ = _facturas_egresos_cache(f_fac.name, f_fac.getvalue(), CODIGO_VERSION)
+    if facturas is None:
+        facturas, _ = _facturas_egresos_cache(f_fac.name, f_fac.getvalue(), CODIGO_VERSION)
     if anios is None:
         anios = obtener_anios_analisis(None, facturas)
     facturas, _ = excluir_años_incompletos(facturas, "Fecha", "Facturación recibida", anios)
@@ -1332,6 +1381,15 @@ def anual_ppd_proveedores(f_fac, f_rep, anios=None) -> pd.DataFrame:
     faltantes = [n for n, c in (("Monto MXN", col_monto), (nombre_fecha, col_fecha)) if c is None]
     if faltantes:
         raise KeyError(f"Faltan columnas: {faltantes}. Columnas encontradas: {list(df_rep.columns)}")
+    if uuids_excluir_divisas:
+        df_rep, pagos_excluidos = excluir_complementos_de_cfdis(
+            df_rep, uuids_excluir_divisas
+        )
+        if pagos_excluidos is None:
+            raise KeyError(
+                "Los complementos de egresos no incluyen UUID DR ni Documento Relacionado "
+                "para excluir pagos vinculados con CFDI de divisas."
+            )
     df_rep = preparar_complementos_egresos(df_rep, col_monto, col_fecha)
     rep_por_año = df_rep[df_rep["Año"].isin(ejercicios)].groupby("Año")["Monto_Num"].sum()
     log_paso("PPD egresos | Fin de agregación de complementos")
@@ -1346,6 +1404,7 @@ def rep_mensual_clientes(
     f_rep,
     anios=None,
     facturas: pd.DataFrame | None = None,
+    uuids_excluir_divisas: set[str] | None = None,
 ) -> tuple[pd.Series | None, str | None]:
     """Complementos de Clientes por MES con los MISMOS pasos que `modulo_ingresos()` / `anual_ppd_clientes()`:
     `_complementos_cache` (Cobro Efectivo = Saldo Inicial − Saldo Final por Fecha_Cobro: fecha de pago),
@@ -1361,6 +1420,15 @@ def rep_mensual_clientes(
             anios = obtener_anios_analisis(facturas)
         facturas, _ = excluir_años_incompletos(facturas, "Fecha", "Facturas", anios)
         rep, _ = _complementos_cache(f_rep.name, f_rep.getvalue(), CODIGO_VERSION)
+        if uuids_excluir_divisas:
+            rep, pagos_excluidos = excluir_complementos_de_cfdis(
+                rep, uuids_excluir_divisas
+            )
+            if pagos_excluidos is None:
+                raise KeyError(
+                    "Los complementos de ingresos no incluyen UUID_DR para excluir pagos "
+                    "relacionados con CFDI de divisas."
+                )
         rep, _ = excluir_años_incompletos(rep, "Fecha_Cobro", "Complementos de pago", anios)
     except KeyError as e:
         return None, e.args[0]

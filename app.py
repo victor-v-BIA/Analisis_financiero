@@ -483,7 +483,8 @@ def main() -> None:
         log_paso("Inicio del módulo Dashboard Ejecutivo")
         modulo_riesgo(file_ingresos_facturas, file_ingresos_pago, file_egresos_facturas,
                       file_egresos_pago, file_nomina, file_egresos_productos=file_egresos_productos,
-                      file_fix=file_fix, file_razones=file_razones)
+                      file_fix=file_fix, file_razones=file_razones,
+                      file_ingresos_productos=file_ingresos_productos)
         log_paso("Fin del módulo Dashboard Ejecutivo")
     elif modulo == "Barrido y Visoría":
         log_paso("Inicio del módulo Barrido y Visoría")

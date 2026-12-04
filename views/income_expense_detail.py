@@ -657,7 +657,7 @@ def _seccion_egresos_sat(
             "dígitos. Los importes se "
             "convierten a MXN por partida: tipo de cambio de la partida, luego el del "
             "encabezado por UUID y finalmente el DOF. Se muestran subtotal y total; "
-            "se excluyen las claves de divisas 841216."
+            "se excluyen las claves de divisas 84121600 a 84121607."
         ),
     )
     if f_egresos_productos is None:

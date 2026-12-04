@@ -159,6 +159,10 @@ TIIE_DEFECTO = 6.79             # último dato conocido de la TIIE a 28 días de
 
 # Análisis de Divisas (clave 841216): identificación de las compras de divisas y parámetros del cruce con el Tipo de Cambio FIX de Banxico
 PREFIJO_DIVISAS = "841216"                       # Clave UNSPSC: cambio de divisas y transferencia de fondos (84121600, 84121603, 84121604, 84121605...)
+CLAVES_DIVISAS_EXCLUIR = (
+    "84121600", "84121601", "84121602", "84121603",
+    "84121604", "84121605", "84121606", "84121607",
+)
 SERIES_COMPRA_DIVISAS = frozenset({"BSM390DIV"})  # Serie del encabezado con la que Santander timbra sus ventas de divisas (las comisiones, 84121500, van sin esta serie)
 RFCS_CASAS_CAMBIO = frozenset({"BMI9704113PA"})   # RFC de Monex: sus facturas recibidas son operaciones cambiarias
 SERIES_FIX = {"SF43718": "USD", "SF46410": "EUR"}  # series del SIE de Banxico: Tipo de Cambio FIX USD/MXN y EUR/MXN
