@@ -4427,18 +4427,22 @@ def _egresos_productos_cache(
 
 
 def _clasificar_base_clase_sat(
-    nombre: str, contenido: bytes, version: str
+    nombre: str, contenido: ContenidoArchivo, version: str
 ) -> str | None:
-    bytes_contenido = _bytes_cacheables(contenido)
-    file_hash = hashlib.sha256(bytes_contenido).hexdigest()
+    contenido_cacheable = _bytes_cacheables(contenido)
+    file_hash = (
+        contenido_cacheable.file_hash
+        if isinstance(contenido_cacheable, _ContenidoEnDisco)
+        else hashlib.sha256(contenido_cacheable).hexdigest()
+    )
     return _clasificar_base_clase_sat_cache(
-        nombre, bytes_contenido, file_hash, version
+        nombre, contenido_cacheable, file_hash, version
     )
 
 
 @st.cache_data(show_spinner=False, max_entries=8, ttl=600)
 def _clasificar_base_clase_sat_cache(
-    _nombre: str, _contenido: bytes, file_hash: str, version: str
+    _nombre: str, _contenido: ContenidoArchivo, file_hash: str, version: str
 ) -> str | None:
     columnas = {
         _norm(str(columna))

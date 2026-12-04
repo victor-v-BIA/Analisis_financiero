@@ -1017,6 +1017,36 @@ class CurrencyConversionTests(unittest.TestCase):
             "egresos",
         )
 
+    def test_module_classifier_accepts_materialized_upload_reference(self):
+        class UploadedFile(BytesIO):
+            name = "CFDIs Recibidos Productos.csv"
+            file_id = "classifier-materialized-upload"
+            size = 120
+
+        uploaded = UploadedFile(
+            b"UUID CFDI Recibido,Codigo SAT,Fecha,Importe,"
+            b"Impuestos Trasladados,Impuestos Retenidos\n"
+            b"R1,10101010,2025-01-15,100,16,0\n"
+        )
+        with TemporaryDirectory() as temp_dir:
+            with (
+                patch("core.loader.tempfile.gettempdir", return_value=temp_dir),
+                patch("core.loader.st.session_state", {}),
+            ):
+                materialized = materializar_archivos_subidos(
+                    [uploaded], scope="classifier-test"
+                )[0]
+                self.assertIsInstance(materialized.getvalue(), _ContenidoEnDisco)
+
+                result = _clasificar_base_clase_sat(
+                    materialized.name,
+                    materialized.getvalue(),
+                    "classifier-test",
+                )
+
+                self.assertEqual(result, "egresos")
+                materializar_archivos_subidos([], scope="classifier-test")
+
 
 if __name__ == "__main__":
     unittest.main()
