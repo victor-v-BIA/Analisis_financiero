@@ -149,7 +149,7 @@ def _html_tabla_concentracion(
         ".conc-table-wrap{max-height:500px;max-width:auto;overflow:auto;border:0.5px solid rgba(128,128,128,.20);"
         "border-radius:.5rem}"
         ".conc-table{width:100%;border-collapse:collapse;font-size:.875rem}"
-        ".conc-table th,.conc-table td{padding:.55rem .65rem;"
+        ".conc-table th,.conc-table td{padding:.25rem .65rem;"
         "border:0.5px solid rgba(128,128,128,.18);text-align:left;white-space:nowrap}"
         ".conc-table th:first-child,.conc-table td:first-child,"
         ".conc-table th:nth-child(2),.conc-table td:nth-child(2){text-align:left}"
