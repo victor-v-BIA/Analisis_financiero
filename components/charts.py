@@ -42,6 +42,80 @@ def _layout_plotly(fig: go.Figure, y_titulo: str = "MXN", altura: int = 320) -> 
     return fig
 
 
+def _grafica_concentracion_mensual(
+    facturas: pd.DataFrame,
+    cliente: str,
+    agrupa_por_rfc: bool,
+    anios: list[int],
+    nombre_cliente: str,
+) -> go.Figure:
+    """Barras mensuales de ingresos para una empresa en los tres ejercicios más recientes."""
+    columna_cliente = "RFC_Receptor" if agrupa_por_rfc else "Nombre_Receptor"
+    cliente_normalizado = str(cliente).strip()
+    cliente_normalizado = cliente_normalizado.upper() if agrupa_por_rfc else cliente_normalizado
+    ids = facturas[columna_cliente].fillna("").astype(str).str.strip()
+    ids = ids.str.upper() if agrupa_por_rfc else ids
+    ids = ids.where(~ids.isin(["", "NAN"]), "Sin RFC" if agrupa_por_rfc else "Sin nombre")
+    seleccion = (
+        ~facturas["Es_NCR"]
+        & facturas["Fecha"].dt.year.isin(anios)
+        & ids.eq(cliente_normalizado)
+    )
+    datos = facturas.loc[seleccion, ["Fecha", "Total"]].copy()
+    datos["Periodo"] = datos["Fecha"].dt.to_period("M")
+    ingresos = datos.groupby("Periodo", observed=True)["Total"].sum()
+
+    periodos = pd.period_range(
+        f"{min(anios)}-01",
+        f"{max(anios)}-12",
+        freq="M",
+    )
+    ingresos = (
+        ingresos.reindex(periodos, fill_value=0.0)
+        .rename("Monto")
+        .rename_axis("Periodo")
+        .reset_index()
+    )
+    ingresos["Fecha"] = ingresos["Periodo"].astype(str)
+    ingresos["Periodo"] = ingresos["Periodo"].apply(
+        lambda periodo: f"{MESES_ES[periodo.month - 1]} {periodo.year}"
+    )
+
+    fig = px.bar(
+        ingresos,
+        x="Periodo",
+        y="Monto",
+        custom_data=["Fecha"],
+        color_discrete_sequence=["#4160B4"],
+        category_orders={"Periodo": ingresos["Periodo"].tolist()},
+        labels={"Monto": "Ingresos (MXN)", "Periodo": "Mes y año"},
+    )
+    fig.update_traces(
+        hovertemplate=(
+            f"<b>{nombre_cliente}</b><br>Fecha: %{{customdata[0]}}<br>"
+            "Ingresos: $%{y:,.2f}<extra></extra>"
+        )
+    )
+    fig = _layout_plotly(fig, y_titulo="Ingresos (MXN)", altura=440)
+    fig.update_layout(
+        margin=dict(l=90, r=20, t=20, b=80),
+        showlegend=False,
+        hovermode="x unified",
+        bargap=0.15,
+    )
+    tick_indices = list(range(0, len(ingresos), 3))
+    fig.update_xaxes(
+        type="category",
+        tickmode="array",
+        tickvals=ingresos.iloc[tick_indices]["Periodo"].tolist(),
+        ticktext=ingresos.iloc[tick_indices]["Periodo"].tolist(),
+        tickangle=-45,
+        showgrid=False,
+    )
+    fig.update_yaxes(tickformat=",.2f", showgrid=True, gridcolor="rgba(128,128,128,.2)")
+    return fig
+
+
 def _layout_eco(fig: go.Figure, anios_str: list[str], titulo_y: str) -> go.Figure:
     fig = _layout_plotly(fig, y_titulo=titulo_y, altura=330)
     fig.update_layout(margin=dict(l=90, r=10, t=40, b=40), hovermode="closest",
