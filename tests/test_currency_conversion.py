@@ -1115,16 +1115,20 @@ class CurrencyConversionTests(unittest.TestCase):
 
         received_csv = (
             b"UUID,Fecha y Hora,RFC Emisor,Nombre Emisor,Estatus,Tipo Documento,"
-            b"Metodo de Pago,Total,Moneda,Tipo de Cambio\n"
-            b"R1,2025-01-01,X,Y,Activo,Factura,PUE,100,USD,19\n"
-            b"R2,2025-01-01,X,Y,Activo,Factura,PUE,100,USD,0\n"
+            b"Metodo de Pago,Total,Total MXN TC,SubTotal,Moneda,Tipo de Cambio\n"
+            b"R1,2025-01-01,X,Y,Activo,Factura,PUE,100,1900,80,USD,19\n"
+            b"R2,2025-01-01,X,Y,Activo,Factura,PUE,100,,80,USD,0\n"
         )
         received, _ = leer_facturas_egresos(
             "SAT CFDIs Recibidos.csv", received_csv
         )
         converted, excluded = facturas_a_mxn(received)
         self.assertEqual(converted.loc[converted["UUID"] == "R1", "Total"].iloc[0], 1900)
-        self.assertEqual(converted.loc[converted["UUID"] == "R1", "SubTotal_MXN"].iloc[0], 1900)
+        self.assertEqual(converted.loc[converted["UUID"] == "R1", "SubTotal_MXN"].iloc[0], 1520)
+        self.assertAlmostEqual(
+            converted.loc[converted["UUID"] == "R1", "Factor_SubTotal"].iloc[0],
+            0.8,
+        )
         self.assertTrue(pd.isna(received.loc[received["UUID"] == "R2", "Total"]).all())
         self.assertEqual(excluded, 1)
 
@@ -1186,7 +1190,7 @@ class CurrencyConversionTests(unittest.TestCase):
         pagos = pd.DataFrame({
             "Monto MXN": [1000.0],
             "Fecha Pago": ["2025-01-15"],
-            "Documento Relacionado": ["E1"],
+            "Documento Relacionado": [" E 1 "],
             "Estatus": ["Activo"],
         })
         preparados = preparar_complementos_egresos(
@@ -1204,9 +1208,10 @@ class CurrencyConversionTests(unittest.TestCase):
             pd.Series([600.0], index=periodos),
             egresos_nomina=pd.Series([200.0], index=periodos),
         )
-        self.assertEqual(figura.data[1].y.tolist(), [-600.0])
-        self.assertEqual(figura.data[2].y.tolist(), [-200.0])
-        self.assertEqual(figura.data[3].y.tolist(), [200.0])
+        self.assertEqual(len(figura.data), 3)
+        self.assertEqual(figura.data[1].name, "Egresos")
+        self.assertEqual(figura.data[1].y.tolist(), [-800.0])
+        self.assertEqual(figura.data[2].y.tolist(), [200.0])
 
     def test_issued_sat_export_without_issuer_rfc_does_not_use_customer_rfc(self):
         emitted_csv = (

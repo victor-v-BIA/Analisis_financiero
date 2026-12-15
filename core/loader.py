@@ -865,7 +865,7 @@ def leer_facturas_egresos(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.
     subtotal_mxn = None
     if "Subtotal MXN TC" in df.columns:
         subtotal_mxn = a_numero(df["Subtotal MXN TC"])
-    elif "Total MXN TC" not in df.columns and "SubTotal" in df.columns:
+    elif "SubTotal" in df.columns:
         subtotal_mxn = a_numero(df["SubTotal"]) * factor_origen
     if subtotal_mxn is None:
         subtotal_mxn = total_mxn
@@ -1057,14 +1057,22 @@ def preparar_complementos_egresos(
     factores = pd.Series(1.0, index=df_rep.index, dtype=float)
     if facturas is not None and col_relacion is not None and "Factor_SubTotal" in facturas.columns:
         uuid_facturas = (
-            facturas["UUID"].fillna("").astype(str).str.strip().str.upper()
+            facturas["UUID"]
+            .fillna("")
+            .astype(str)
+            .str.replace(r"\s+", "", regex=True)
+            .str.upper()
         )
         factores_facturas = pd.Series(
             facturas["Factor_SubTotal"].astype(float).to_numpy(),
             index=uuid_facturas,
         )
         uuid_relacion = (
-            df_rep[col_relacion].fillna("").astype(str).str.strip().str.upper()
+            df_rep[col_relacion]
+            .fillna("")
+            .astype(str)
+            .str.replace(r"\s+", "", regex=True)
+            .str.upper()
         )
         factores = uuid_relacion.map(factores_facturas).fillna(1.0)
     df_rep["Pago_SubTotal"] = (df_rep["Monto_Num"] * factores).round(2)

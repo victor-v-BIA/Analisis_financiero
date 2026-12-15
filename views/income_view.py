@@ -208,12 +208,13 @@ def _figura_ingresos_egresos(periodos: pd.PeriodIndex, ingresos: pd.Series,
     
     """Crea una serie mensual con ingresos y egresos alrededor de cero y su diferencia."""
     x = [str(periodo) for periodo in periodos]
-    egresos_negativos = -egresos.abs() if forzar_egresos_negativos else -egresos
-    nomina_negativa = (
-        -egresos_nomina.abs() if forzar_egresos_negativos else -egresos_nomina
-    ) if egresos_nomina is not None else None
     ingresos_totales = ingresos + ingresos_nomina if ingresos_nomina is not None else ingresos
     egresos_totales = egresos + egresos_nomina if egresos_nomina is not None else egresos
+    egresos_negativos = (
+        -egresos_totales.abs()
+        if forzar_egresos_negativos
+        else -egresos_totales
+    )
     diferencia = ingresos_totales - egresos_totales
     fig = go.Figure()
     fig.add_trace(go.Bar(
@@ -227,15 +228,9 @@ def _figura_ingresos_egresos(periodos: pd.PeriodIndex, ingresos: pd.Series,
         ))
     fig.add_trace(go.Bar(
         x=x, y=egresos_negativos, name="Egresos", marker_color="#60A5FA",
-        customdata=egresos,
+        customdata=egresos_totales,
         hovertemplate="<b>%{x}</b><br>Egresos: $%{customdata:,.2f}<extra></extra>",
     ))
-    if nomina_negativa is not None:
-        fig.add_trace(go.Bar(
-            x=x, y=nomina_negativa, name="Nómina", marker_color="#8B5CF6",
-            customdata=egresos_nomina,
-            hovertemplate="<b>%{x}</b><br>Nómina: $%{customdata:,.2f}<extra></extra>",
-        ))
     if mostrar_diferencia:
         fig.add_trace(go.Scatter(
             x=x, y=diferencia, name="Diferencia", mode="lines+markers",
@@ -341,9 +336,13 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
     ingresos_devengados = (
         sumar_por_mes(facturas_ing, "Fecha", "SubTotal_MXN") - ncr_ing
     )
-    egresos_sin_nomina = (
+    egresos_devengados = (
         sumar_por_mes(facturas_egr, "Fecha", "SubTotal_MXN")
         - ncr_egr
+        + (egresos_nomina_devengada if egresos_nomina_devengada is not None else 0.0)
+    )
+    egresos_sin_nomina = egresos_devengados - (
+        egresos_nomina_devengada if egresos_nomina_devengada is not None else 0.0
     )
     fig_neta = _figura_ingresos_egresos(
         periodos, ingresos_devengados,
@@ -399,8 +398,8 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
                 pagos_egr, col_monto, col_fecha, facturas=fac_egr
             )
             pagos_egr = pagos_egr[pagos_egr["Año"].isin(ejercicios)]
-    ingresos_complementos_egr = (sumar_por_mes(pagos_egr, "Mes", "Pago_SubTotal")
-                                 if pagos_egr is not None else None)
+    egresos_complementos = (sumar_por_mes(pagos_egr, "Mes", "Pago_SubTotal")
+                            if pagos_egr is not None else None)
 
     egresos_nomina_flujo, _ = (
         _nomina_egresos_mensual_mxn(
@@ -414,18 +413,16 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
 
     flujo_completo = (
         ingresos_complementos is not None
-        and ingresos_complementos_egr is not None
+        and egresos_complementos is not None
         and egresos_nomina_flujo is not None
     )
     ingresos_flujo = ingresos_pue + (ingresos_complementos if ingresos_complementos is not None else 0)
-    egresos_flujo = (
-        egresos_pue
-        + (ingresos_complementos_egr if ingresos_complementos_egr is not None else 0)
-        + (egresos_nomina_flujo if egresos_nomina_flujo is not None else 0)
+    egresos_proveedores_flujo = egresos_pue + (
+        egresos_complementos if egresos_complementos is not None else 0
     )
     st.markdown("**Flujo Fiscal Mensual**" if flujo_completo else "**Flujo Fiscal**")
     fig_flujo = _figura_ingresos_egresos(
-        periodos, ingresos_flujo, egresos_flujo,
+        periodos, ingresos_flujo, egresos_proveedores_flujo,
         egresos_nomina=egresos_nomina_flujo,
         mostrar_diferencia=True)
     render_grafica(fig_flujo, key="ing_fig_flujo",  width="stretch")
