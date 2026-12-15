@@ -47,6 +47,8 @@ from core.finance_logic import (resumen_mensual, ncr_por_año, complementos_vige
                                 _nomina_egresos_mensual_mxn)
 from debug_log import log_df, log_paso
 
+_VERSION_CACHE_INGRESOS = "2026-12-15-facturacion-neta-nomina-percepciones"
+
 
 @st.cache_data(show_spinner=False, max_entries=4, ttl=600)
 def _uuids_divisas_emitidos_parquet_cache(
@@ -250,6 +252,67 @@ def _figura_ingresos_egresos(periodos: pd.PeriodIndex, ingresos: pd.Series,
     return fig
 
 
+def _sumar_por_mes(
+    df: pd.DataFrame,
+    fecha: str,
+    monto: str,
+    periodos: pd.PeriodIndex,
+) -> pd.Series:
+    fechas = df[fecha]
+    periodos_df = (
+        fechas
+        if isinstance(fechas.dtype, pd.PeriodDtype)
+        else fechas.dt.to_period("M")
+    )
+    serie = df.assign(_Periodo=periodos_df).groupby("_Periodo")[monto].sum()
+    return serie.reindex(periodos, fill_value=0.0).astype(float)
+
+
+def _calcular_facturacion_neta_mensual(
+    fac_ing: pd.DataFrame,
+    fac_egr: pd.DataFrame,
+    periodos: pd.PeriodIndex,
+    egresos_nomina_devengada: pd.Series | None,
+) -> tuple[pd.Series, pd.Series, pd.Series]:
+    facturas_ing = fac_ing[~fac_ing["Es_NCR"]]
+    facturas_egr = fac_egr[~fac_egr["Es_NCR"]]
+    ncr_ing = _sumar_por_mes(
+        fac_ing[fac_ing["Es_NCR"]].assign(
+            SubTotal_MXN=lambda d: d["SubTotal_MXN"].abs()
+        ),
+        "Fecha",
+        "SubTotal_MXN",
+        periodos,
+    )
+    ncr_egr = _sumar_por_mes(
+        fac_egr[fac_egr["Es_NCR"]].assign(
+            SubTotal_MXN=lambda d: d["SubTotal_MXN"].abs()
+        ),
+        "Fecha",
+        "SubTotal_MXN",
+        periodos,
+    )
+    ingresos_devengados = (
+        _sumar_por_mes(
+            facturas_ing, "Fecha", "SubTotal_MXN", periodos
+        )
+        - ncr_ing
+    )
+    egresos_devengados = (
+        _sumar_por_mes(
+            facturas_egr, "Fecha", "SubTotal_MXN", periodos
+        )
+        - ncr_egr
+        + (
+            egresos_nomina_devengada
+            if egresos_nomina_devengada is not None
+            else 0.0
+        )
+    )
+    diferencia_devengada = ingresos_devengados - egresos_devengados
+    return ingresos_devengados, egresos_devengados, diferencia_devengada
+
+
 def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
                                    f_fac_egr, f_pago_egr, f_pago_ing, f_nomina,
                                    anios_5, ejercicios, pdf_elements: list,
@@ -310,22 +373,6 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
         [pd.Period(f"{anio}-{mes:02d}", freq="M") for anio in anios for mes in range(1, 13)],
         freq="M",)
 
-    def sumar_por_mes(df: pd.DataFrame, fecha: str, monto: str) -> pd.Series:
-        fechas = df[fecha]
-        periodos_df = fechas if isinstance(fechas.dtype, pd.PeriodDtype) else fechas.dt.to_period("M")
-        serie = df.assign(_Periodo=periodos_df).groupby("_Periodo")[monto].sum()
-        return serie.reindex(periodos, fill_value=0.0).astype(float)
-
-    facturas_ing = fac_ing[~fac_ing["Es_NCR"]]
-    facturas_egr = fac_egr[~fac_egr["Es_NCR"]]
-    ncr_ing = sumar_por_mes(
-        fac_ing[fac_ing["Es_NCR"]].assign(SubTotal_MXN=lambda d: d["SubTotal_MXN"].abs()),
-        "Fecha", "SubTotal_MXN",
-    )
-    ncr_egr = sumar_por_mes(
-        fac_egr[fac_egr["Es_NCR"]].assign(SubTotal_MXN=lambda d: d["SubTotal_MXN"].abs()),
-        "Fecha", "SubTotal_MXN",
-    )
     nomina_raw = cargar_base(f_nomina) if f_nomina is not None else None
     egresos_nomina_devengada, _ = (
         _nomina_egresos_mensual_mxn(
@@ -336,13 +383,13 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
         )
         if nomina_raw is not None else (None, None)
     )
-    ingresos_devengados = (
-        sumar_por_mes(facturas_ing, "Fecha", "SubTotal_MXN") - ncr_ing
-    )
-    egresos_devengados = (
-        sumar_por_mes(facturas_egr, "Fecha", "SubTotal_MXN")
-        - ncr_egr
-        + (egresos_nomina_devengada if egresos_nomina_devengada is not None else 0.0)
+    ingresos_devengados, egresos_devengados, _ = (
+        _calcular_facturacion_neta_mensual(
+            fac_ing,
+            fac_egr,
+            periodos,
+            egresos_nomina_devengada,
+        )
     )
     egresos_sin_nomina = egresos_devengados - (
         egresos_nomina_devengada if egresos_nomina_devengada is not None else 0.0
@@ -364,13 +411,28 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
         "custom_height": 170,
     })
 
-    ingresos_pue = sumar_por_mes(
-        facturas_ing[facturas_ing["Metodo_Pago"].eq("PUE")], "Fecha", "SubTotal_MXN")
-    egresos_pue = sumar_por_mes(
-        facturas_egr[facturas_egr["Metodo_Pago"].eq("PUE")], "Fecha", "SubTotal_MXN")
+    facturas_ing = fac_ing[~fac_ing["Es_NCR"]]
+    facturas_egr = fac_egr[~fac_egr["Es_NCR"]]
+    ingresos_pue = _sumar_por_mes(
+        facturas_ing[facturas_ing["Metodo_Pago"].eq("PUE")],
+        "Fecha",
+        "SubTotal_MXN",
+        periodos,
+    )
+    egresos_pue = _sumar_por_mes(
+        facturas_egr[facturas_egr["Metodo_Pago"].eq("PUE")],
+        "Fecha",
+        "SubTotal_MXN",
+        periodos,
+    )
     rep_ing = aplicar_factor_subtotal_complementos(rep_ing, fac_ing)
-    ingresos_complementos = (sumar_por_mes(rep_ing, "Fecha_Cobro", "Cobro_SubTotal")
-                             if f_pago_ing is not None else None)
+    ingresos_complementos = (
+        _sumar_por_mes(
+            rep_ing, "Fecha_Cobro", "Cobro_SubTotal", periodos
+        )
+        if f_pago_ing is not None
+        else None
+    )
 
     pagos_egr = None
     if f_pago_egr is not None:
@@ -401,8 +463,11 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
                 pagos_egr, col_monto, col_fecha, facturas=fac_egr
             )
             pagos_egr = pagos_egr[pagos_egr["Año"].isin(ejercicios)]
-    egresos_complementos = (sumar_por_mes(pagos_egr, "Mes", "Pago_SubTotal")
-                            if pagos_egr is not None else None)
+    egresos_complementos = (
+        _sumar_por_mes(pagos_egr, "Mes", "Pago_SubTotal", periodos)
+        if pagos_egr is not None
+        else None
+    )
 
     egresos_nomina_flujo, _ = (
         _nomina_egresos_mensual_mxn(
@@ -453,6 +518,10 @@ def modulo_ingresos(file_ingresos_facturas, file_ingresos_pago, anios_5=None,
                     file_egresos_facturas=None, file_egresos_pago=None, file_nomina=None,
                     file_ingresos_productos=None, file_egresos_productos=None) -> None:
     st.title("Facturación Emitida e Ingresos")
+
+    if st.session_state.get("_cache_ingresos_version") != _VERSION_CACHE_INGRESOS:
+        st.cache_data.clear()
+        st.session_state["_cache_ingresos_version"] = _VERSION_CACHE_INGRESOS
 
     if file_ingresos_facturas is None:
         st.info("Falta el archivo de Facturación Emitida")

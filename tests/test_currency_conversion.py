@@ -62,6 +62,7 @@ from utils import _ArchivoMem, _ContenidoEnDisco
 from views.income_view import (
     _excluir_divisas_productos_emitidos,
     _figura_ingresos_egresos,
+    _calcular_facturacion_neta_mensual,
 )
 
 
@@ -1183,6 +1184,17 @@ class CurrencyConversionTests(unittest.TestCase):
         self.assertEqual(facturacion_neta.tolist(), [1000.0, 2000.0])
         self.assertEqual(flujo.tolist(), [1000.0, 2000.0])
 
+    def test_nomina_reader_keeps_total_perceptions(self):
+        nomina_csv = (
+            b"UUID,Fecha Pago,Estatus,Total Percepciones,Total\n"
+            b"N1,2021-01-04,Activo,9699.27,9699.27\n"
+        )
+
+        nomina = leer_archivo("SAT CFDI Nomina.csv", nomina_csv)
+
+        self.assertIn("Total Percepciones", nomina.columns)
+        self.assertEqual(nomina.iloc[0]["Total Percepciones"], 9699.27)
+
     def test_outgoing_payment_subtotal_and_chart_difference_include_payroll(self):
         facturas = pd.DataFrame({
             "UUID": ["E1"],
@@ -1213,6 +1225,31 @@ class CurrencyConversionTests(unittest.TestCase):
         self.assertEqual(figura.data[1].name, "Egresos")
         self.assertEqual(figura.data[1].y.tolist(), [-800.0])
         self.assertEqual(figura.data[2].y.tolist(), [200.0])
+
+    def test_edag_net_billing_january_includes_payroll(self):
+        periodos = pd.period_range("2021-01", periods=1, freq="M")
+        fac_ing = pd.DataFrame({
+            "Fecha": pd.to_datetime(["2021-01-15"]),
+            "SubTotal_MXN": [15072760.33],
+            "Es_NCR": [False],
+        })
+        fac_egr = pd.DataFrame({
+            "Fecha": pd.to_datetime(["2021-01-15"]),
+            "SubTotal_MXN": [7556507.04],
+            "Es_NCR": [False],
+        })
+        nomina = pd.Series([6796169.40], index=periodos)
+
+        ingresos, egresos, diferencia = _calcular_facturacion_neta_mensual(
+            fac_ing,
+            fac_egr,
+            periodos,
+            nomina,
+        )
+
+        self.assertAlmostEqual(ingresos.loc["2021-01"], 15072760.33, places=2)
+        self.assertAlmostEqual(egresos.loc["2021-01"], 14352676.44, places=2)
+        self.assertAlmostEqual(diferencia.loc["2021-01"], 720083.89, places=2)
 
     def test_issued_sat_export_without_issuer_rfc_does_not_use_customer_rfc(self):
         emitted_csv = (
