@@ -42,14 +42,13 @@ def _layout_plotly(fig: go.Figure, y_titulo: str = "MXN", altura: int = 320) -> 
     return fig
 
 
-def _grafica_concentracion_mensual(
+def _serie_concentracion_mensual(
     facturas: pd.DataFrame,
     cliente: str,
     agrupa_por_rfc: bool,
     anios: list[int],
-    nombre_cliente: str,
-) -> go.Figure:
-    """Barras mensuales de ingresos para una empresa en los tres ejercicios más recientes."""
+) -> list[float]:
+    """Ingresos mensuales de una empresa durante los tres ejercicios más recientes."""
     columna_cliente = "RFC_Receptor" if agrupa_por_rfc else "Nombre_Receptor"
     cliente_normalizado = str(cliente).strip()
     cliente_normalizado = cliente_normalizado.upper() if agrupa_por_rfc else cliente_normalizado
@@ -76,44 +75,93 @@ def _grafica_concentracion_mensual(
         .rename_axis("Periodo")
         .reset_index()
     )
-    ingresos["Fecha"] = ingresos["Periodo"].astype(str)
-    ingresos["Periodo"] = ingresos["Periodo"].apply(
-        lambda periodo: f"{MESES_ES[periodo.month - 1]} {periodo.year}"
-    )
+    return ingresos["Monto"].astype(float).tolist()
 
-    fig = px.bar(
-        ingresos,
-        x="Periodo",
-        y="Monto",
-        custom_data=["Fecha"],
-        color_discrete_sequence=["#4160B4"],
-        category_orders={"Periodo": ingresos["Periodo"].tolist()},
-        labels={"Monto": "Ingresos (MXN)", "Periodo": "Mes y año"},
+
+def _html_tabla_concentracion(
+    tabla: pd.DataFrame,
+    anios: list[int],
+) -> str:
+    """Tabla de concentración con mini histogramas HTML y hover por barra."""
+    periodos = [
+        f"{MESES_ES[mes - 1]} {anio}"
+        for anio in anios
+        for mes in range(1, 13)
+    ]
+    columnas = [col for col in tabla.columns if col != "Historial mensual"]
+    encabezados = "".join(
+        f"<th>{escape(str(columna))}</th>"
+        for columna in [*columnas, "Ingresos "]
     )
-    fig.update_traces(
-        hovertemplate=(
-            f"<b>{nombre_cliente}</b><br>Fecha: %{{customdata[0]}}<br>"
-            "Ingresos: $%{y:,.2f}<extra></extra>"
-        )
+    filas = []
+
+    for _, fila in tabla.iterrows():
+        celdas = []
+        for columna in columnas:
+            valor = fila[columna]
+            if columna == "Facturación Total":
+                texto = _formatear_mxn(valor) if pd.notnull(valor) else ""
+            elif columna == "%":
+                texto = f"{float(valor):,.2f}%"
+            else:
+                texto = escape(str(valor))
+            celdas.append(f"<td>{texto}</td>")
+
+        valores = fila["Historial mensual"]
+        if isinstance(valores, (list, tuple, np.ndarray)) and len(valores) == len(periodos):
+            maximo = max(float(valor) for valor in valores)
+            barras = []
+            for periodo, valor in zip(periodos, valores):
+                titulo = f"{periodo}: {_formatear_mxn(float(valor))}"
+                altura = (
+                    max(1, round(38 * float(valor) / maximo))
+                    if maximo > 0
+                    else 1
+                )
+                barras.append(
+                    f'<span class="sparkline-bar" title="{escape(titulo)}" '
+                    f'data-height="{altura}"></span>'
+                )
+            grafica = (
+                '<span class="sparkline" role="img" '
+                'aria-label="Ingresos mensuales de los últimos tres años">'
+                + "".join(barras)
+                + "</span>"
+                + "<script>(function(){"
+                + "const root=document.currentScript.parentElement;"
+                + "const chart=root.querySelector('.sparkline');"
+                + "chart.style.display='flex';chart.style.alignItems='flex-end';"
+                + "chart.style.gap='2px';chart.style.width='220px';chart.style.height='42px';"
+                + "root.querySelectorAll('.sparkline-bar').forEach(function(bar){"
+                + "bar.style.display='block';bar.style.flex='1';bar.style.minWidth='2px';"
+                + "bar.style.maxWidth='5px';bar.style.height=bar.dataset.height+'px';"
+                + "bar.style.background='#4160B4';bar.style.borderRadius='1px 1px 0 0';"
+                + "});})();</script>"
+            )
+        else:
+            grafica = ""
+        celdas.append(f"<td>{grafica}</td>")
+        clase = "total" if fila.get("RFC") == "TOTAL GENERAL" or fila.get("Razón Social") == "TOTAL GENERAL" else ""
+        filas.append(f'<tr class="{clase}">{"".join(celdas)}</tr>')
+
+    return (
+        "<style>"
+        ".conc-table-wrap{max-height:auto;max-width:auto;overflow:auto;border:0.5px solid rgba(128,128,128,.20);"
+        "border-radius:.5rem}"
+        ".conc-table{width:100%;border-collapse:collapse;font-size:.875rem}"
+        ".conc-table th,.conc-table td{padding:.55rem .65rem;"
+        "border:0.5px solid rgba(128,128,128,.18);text-align:left;white-space:nowrap}"
+        ".conc-table th:first-child,.conc-table td:first-child,"
+        ".conc-table th:nth-child(2),.conc-table td:nth-child(2){text-align:left}"
+        ".conc-table th{position:sticky;top:0;background:rgba(128,128,128,.16);z-index:1;"
+        "font-weight:700;border:0.5px solid rgba(128,128,128,.55);"
+        "border-bottom:2px solid rgba(128,128,128,.65)}"
+        ".conc-table tr.total{font-weight:700;background:rgba(128,128,128,.10)}"
+        "</style>"
+        '<div class="conc-table-wrap"><table class="conc-table">'
+        f"<thead><tr>{encabezados}</tr></thead>"
+        f"<tbody>{''.join(filas)}</tbody></table></div>"
     )
-    fig = _layout_plotly(fig, y_titulo="Ingresos (MXN)", altura=440)
-    fig.update_layout(
-        margin=dict(l=90, r=20, t=20, b=80),
-        showlegend=False,
-        hovermode="x unified",
-        bargap=0.15,
-    )
-    tick_indices = list(range(0, len(ingresos), 3))
-    fig.update_xaxes(
-        type="category",
-        tickmode="array",
-        tickvals=ingresos.iloc[tick_indices]["Periodo"].tolist(),
-        ticktext=ingresos.iloc[tick_indices]["Periodo"].tolist(),
-        tickangle=-45,
-        showgrid=False,
-    )
-    fig.update_yaxes(tickformat=",.2f", showgrid=True, gridcolor="rgba(128,128,128,.2)")
-    return fig
 
 
 def _layout_eco(fig: go.Figure, anios_str: list[str], titulo_y: str) -> go.Figure:

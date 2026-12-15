@@ -30,7 +30,8 @@ from components.charts import (_grafica_diferencia_anual, _html_detalle_anual, _
                                 _grafica_ciclos_lineas,_grafica_velas,_grafica_plazos_comparativa,
                                 _layout_plotly,_html_tabla_sin_facturacion,
                                 render_grafica,fig_tc_fix_vs_facturado,_html_tabla_intermediarios,
-                                 _html_kpis_divisas,_grafica_concentracion_mensual)
+                                 _html_kpis_divisas,_serie_concentracion_mensual,
+                                 _html_tabla_concentracion)
 
 from core.finance_logic import ( _tabla_detalle_anual, _anios_cobertura_completa,_flujo_bruto_mensual,
                                 _ohlc_mensual,_promedios_mensuales_historicos,_series_anuales_por_mes,
@@ -850,8 +851,31 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
             fila_total_app.loc[0, "%"] = tabla_conc_app["%"].sum()
             tabla_conc_app = pd.concat([tabla_conc_app, fila_total_app], ignore_index=True)
 
+            clientes_histograma = tabla_conc_app.iloc[:-1]
+            columna_cliente = "RFC" if conc["agrupa_por_rfc"] else "Razón Social"
+            ids_histograma = clientes_histograma[columna_cliente].dropna().astype(str).tolist()
+            anios_histograma = sorted(int(anio) for anio in anios_5)[-3:]
+            series_mensuales = [[] for _ in ids_histograma]
+            if facturas_ing is not None:
+                series_mensuales = [
+                    _serie_concentracion_mensual(
+                        facturas_ing,
+                        cliente,
+                        conc["agrupa_por_rfc"],
+                        anios_histograma,
+                    )
+                    for cliente in ids_histograma
+                ]
+            posicion_historial = tabla_conc_app.columns.get_loc("%") + 1
+            tabla_conc_app.insert(
+                posicion_historial,
+                "Historial mensual",
+                [*series_mensuales, []],
+            )
+
             # Copia redondeada para el PDF en Concentración
             tabla_conc_pdf = tabla_conc_app.copy()
+            tabla_conc_pdf = tabla_conc_pdf.drop(columns=["Historial mensual"])
             if "Facturación Total" in tabla_conc_pdf.columns:
                 tabla_conc_pdf["Facturación Total"] = tabla_conc_pdf["Facturación Total"].apply(
                     lambda val: _formatear_mxn(val) if pd.notnull(val) else val)
@@ -870,42 +894,11 @@ def modulo_riesgo(f_ingresos_fac, f_ingresos_pago, f_egresos_fac, f_egresos_pago
                                  "df": tabla_conc_pdf, 
                                  "note": nota_conc})
             
-            col_tabla.dataframe(
-                tabla_conc_app.style.format({
-                    "Facturación Total": lambda val: _formatear_mxn(val) if pd.notnull(val) else val,
-                    "%": lambda val: f"{val:,.2f}%" if pd.notnull(val) else val,
-                }),
-                hide_index=True,width='stretch',height=ALTURA_CONC,)
-
-            clientes_histograma = tabla_conc_app.iloc[:-1]
-            columna_cliente = "RFC" if conc["agrupa_por_rfc"] else "Razón Social"
-            ids_histograma = clientes_histograma[columna_cliente].dropna().astype(str).tolist()
-            opciones_empresa = {
-                (
-                    conc["nombre_por_id"].get(cliente, cliente)
-                    if conc["agrupa_por_rfc"]
-                    else cliente
-                ): cliente
-                for cliente in ids_histograma
-            }
-            anios_histograma = sorted(int(anio) for anio in anios_5)[-3:]
-            if facturas_ing is not None and opciones_empresa:
-                empresa_seleccionada = st.selectbox(
-                    "Empresa: ",
-                    list(opciones_empresa),
-                    key="exec_concentracion_empresa",
+            with col_tabla:
+                st.html(
+                    _html_tabla_concentracion(tabla_conc_app, anios_histograma),
+                    unsafe_allow_javascript=True,
                 )
-                cliente_seleccionado = opciones_empresa[empresa_seleccionada]
-                fig_histograma_conc = _grafica_concentracion_mensual(
-                    facturas_ing,
-                    cliente_seleccionado,
-                    conc["agrupa_por_rfc"],
-                    anios_histograma,
-                    empresa_seleccionada,
-                )
-                st.markdown("**Ingresos por empresa — últimos 3 años**")
-                st.caption("Volumen de ingresos de cada empresa")
-                render_grafica(fig_histograma_conc, key="exec_concentracion_3_anios")
     elif conc["motivo"] is not None:
         st.info(f"No se muestra esta sección: {conc['motivo']}.")
 
