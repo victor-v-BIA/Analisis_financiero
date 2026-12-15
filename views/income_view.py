@@ -331,7 +331,7 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
         _nomina_egresos_mensual_mxn(
             nomina_raw,
             periodos,
-            col_importe="Total",
+            col_importe="Total Percepciones",
             fecha_preferida="pago",
         )
         if nomina_raw is not None else (None, None)
@@ -408,7 +408,7 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
         _nomina_egresos_mensual_mxn(
             nomina_raw,
             periodos,
-            col_importe="Total",
+            col_importe="Total Percepciones",
             fecha_preferida="pago",
         )
         if nomina_raw is not None else (None, None)

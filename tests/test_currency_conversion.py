@@ -1155,7 +1155,7 @@ class CurrencyConversionTests(unittest.TestCase):
         )
         self.assertEqual(result_sin_relacion["Cobro_SubTotal"].tolist(), [300.0])
 
-    def test_nomina_uses_payment_date_for_net_billing_and_flow(self):
+    def test_nomina_uses_perceptions_and_payment_date_for_billing_and_flow(self):
         nomina = pd.DataFrame({
             "Estatus": ["Activo", "Activo"],
             "Fecha de Certificación": ["2025-01-10", "2025-02-10"],
@@ -1168,20 +1168,20 @@ class CurrencyConversionTests(unittest.TestCase):
         facturacion_neta, motivo_facturacion_neta = _nomina_egresos_mensual_mxn(
             nomina,
             periodos,
-            col_importe="Total",
+            col_importe="Total Percepciones",
             fecha_preferida="pago",
         )
         flujo, motivo_flujo = _nomina_egresos_mensual_mxn(
             nomina,
             periodos,
-            col_importe="Total",
+            col_importe="Total Percepciones",
             fecha_preferida="pago",
         )
 
         self.assertIsNone(motivo_facturacion_neta)
         self.assertIsNone(motivo_flujo)
-        self.assertEqual(facturacion_neta.tolist(), [900.0, 1800.0])
-        self.assertEqual(flujo.tolist(), [900.0, 1800.0])
+        self.assertEqual(facturacion_neta.tolist(), [1000.0, 2000.0])
+        self.assertEqual(flujo.tolist(), [1000.0, 2000.0])
 
     def test_outgoing_payment_subtotal_and_chart_difference_include_payroll(self):
         facturas = pd.DataFrame({
