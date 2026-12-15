@@ -146,7 +146,7 @@ def _html_tabla_concentracion(
 
     return (
         "<style>"
-        ".conc-table-wrap{max-height:auto;max-width:auto;overflow:auto;border:0.5px solid rgba(128,128,128,.20);"
+        ".conc-table-wrap{max-height:500px;max-width:auto;overflow:auto;border:0.5px solid rgba(128,128,128,.20);"
         "border-radius:.5rem}"
         ".conc-table{width:100%;border-collapse:collapse;font-size:.875rem}"
         ".conc-table th,.conc-table td{padding:.55rem .65rem;"
