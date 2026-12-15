@@ -500,7 +500,8 @@ def main() -> None:
         log_paso("Inicio del módulo Ingresos")
         modulo_ingresos(file_ingresos_facturas, file_ingresos_pago, None,
                         file_egresos_facturas, file_egresos_pago, file_nomina,
-                        file_ingresos_productos=file_ingresos_productos)
+                        file_ingresos_productos=file_ingresos_productos,
+                        file_egresos_productos=file_egresos_productos)
         log_paso("Fin del módulo Ingresos")
     else:
         log_paso("Inicio del módulo Egresos")

@@ -698,8 +698,30 @@ def leer_facturas(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.DataFram
                   f"({n_ncr_crudo} NCR detectadas en el archivo, {int(df['Es_NCR'].sum())} tras el filtro).")
 
     # Asignación optimizada con categorías
+    total_mxn = a_numero(df["Total MXN TC"])
+    subtotal_mxn_tc = (
+        a_numero(df["Subtotal MXN TC"])
+        if "Subtotal MXN TC" in df.columns
+        else None
+    )
+    subtotal_origen = (
+        a_numero(df["SubTotal"])
+        if "SubTotal" in df.columns
+        else None
+    )
+    if subtotal_mxn_tc is None and subtotal_origen is not None:
+        total_origen = a_numero(df["Total"])
+        factor_total = total_mxn.div(total_origen.where(total_origen.ne(0)))
+        subtotal_mxn_tc = subtotal_origen * factor_total
+    if subtotal_mxn_tc is None:
+        subtotal_mxn_tc = total_mxn
+    factor_subtotal = subtotal_mxn_tc.div(total_mxn.where(total_mxn.ne(0))).where(
+        total_mxn.ne(0), 1.0
+    )
     df = df.assign(Fecha=a_fecha(df["Fecha y Hora"]),
-                   Total=a_numero(df["Total MXN TC"]),
+                   Total=total_mxn,
+                   SubTotal_MXN=subtotal_mxn_tc,
+                   Factor_SubTotal=factor_subtotal,
                    Metodo_Pago=df["Metodo de Pago"].astype(str).str.upper().astype("category"))
     if "Subtotal MXN TC" in df.columns:
         df["SubTotal"] = a_numero(df["Subtotal MXN TC"])
@@ -756,7 +778,10 @@ def leer_facturas(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.DataFram
                                "Razon Social Receptor", "Nombre Receptor", "Razon Social Cliente",
                                "Razon Social.1")) if c), None))
     
-    columnas = ["UUID", "Fecha", "RFC Emisor", "Nombre Emisor", "Metodo_Pago", "Total", "Es_NCR"]
+    columnas = [
+        "UUID", "Fecha", "RFC Emisor", "Nombre Emisor", "Metodo_Pago",
+        "Total", "SubTotal_MXN", "Factor_SubTotal", "Es_NCR",
+    ]
     if "SubTotal" in df.columns:
         columnas.append("SubTotal")
     renombres = {"RFC Emisor": "RFC_Emisor", "Nombre Emisor": "Nombre_Emisor"}
@@ -842,6 +867,11 @@ def leer_facturas_egresos(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.
         subtotal_mxn = a_numero(df["Subtotal MXN TC"])
     elif "Total MXN TC" not in df.columns and "SubTotal" in df.columns:
         subtotal_mxn = a_numero(df["SubTotal"]) * factor_origen
+    if subtotal_mxn is None:
+        subtotal_mxn = total_mxn
+    factor_subtotal = subtotal_mxn.div(total_mxn.where(total_mxn.ne(0))).where(
+        total_mxn.ne(0), 1.0
+    )
 
     sin_tipo_cambio = ~es_mxn & ~tc_valido
     if "Total MXN TC" not in df.columns and sin_tipo_cambio.any():
@@ -853,6 +883,8 @@ def leer_facturas_egresos(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.
     # Asignación optimizada con categorías
     df = df.assign(Fecha=a_fecha(df["Fecha y Hora"]),
                    Total=total_mxn,
+                   SubTotal_MXN=subtotal_mxn,
+                   Factor_SubTotal=factor_subtotal,
                    Factor_MXN=factor_salida,
                    Metodo_Pago=df["Metodo de Pago"].astype(str).str.upper().astype("category"))
     if subtotal_mxn is not None:
@@ -891,8 +923,10 @@ def leer_facturas_egresos(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.
             lambda columna: a_numero(columna).fillna(0.0)
         ).sum(axis=1)
         
-    columnas_salida = ["UUID", "Fecha", "RFC Emisor", "Nombre Emisor", "Metodo_Pago", "Total",
-                       "Es_NCR", "Factor_MXN", "Serie"]
+    columnas_salida = [
+        "UUID", "Fecha", "RFC Emisor", "Nombre Emisor", "Metodo_Pago", "Total",
+        "SubTotal_MXN", "Factor_SubTotal", "Es_NCR", "Factor_MXN", "Serie",
+    ]
     if "SubTotal" in df.columns:
         columnas_salida.append("SubTotal")
     if columnas_iva:
@@ -992,7 +1026,12 @@ def leer_complementos(nombre: str, contenido: ContenidoArchivo) -> tuple[pd.Data
     _liberar_memoria_arrow()
     return salida, avisos
 
-def preparar_complementos_egresos(df_rep: pd.DataFrame, col_monto: str, col_fecha: str) -> pd.DataFrame:
+def preparar_complementos_egresos(
+    df_rep: pd.DataFrame,
+    col_monto: str,
+    col_fecha: str,
+    facturas: pd.DataFrame | None = None,
+) -> pd.DataFrame:
     """Prepara complementos recibidos con monto MXN y periodo de su propia fecha de pago.
 
     Solo conserva registros activos/vigentes con fecha y monto legibles; los importes quedan redondeados
@@ -1010,6 +1049,25 @@ def preparar_complementos_egresos(df_rep: pd.DataFrame, col_monto: str, col_fech
     df_rep = df_rep.loc[validos].copy()
     fechas = fechas.loc[validos]
     df_rep["Monto_Num"] = montos.loc[validos].round(2)
+    col_relacion = (
+        buscar_columna(df_rep.columns, "UUID_DR")
+        or buscar_columna(df_rep.columns, "UUID DR")
+        or buscar_columna(df_rep.columns, "Documento Relacionado")
+    )
+    factores = pd.Series(1.0, index=df_rep.index, dtype=float)
+    if facturas is not None and col_relacion is not None and "Factor_SubTotal" in facturas.columns:
+        uuid_facturas = (
+            facturas["UUID"].fillna("").astype(str).str.strip().str.upper()
+        )
+        factores_facturas = pd.Series(
+            facturas["Factor_SubTotal"].astype(float).to_numpy(),
+            index=uuid_facturas,
+        )
+        uuid_relacion = (
+            df_rep[col_relacion].fillna("").astype(str).str.strip().str.upper()
+        )
+        factores = uuid_relacion.map(factores_facturas).fillna(1.0)
+    df_rep["Pago_SubTotal"] = (df_rep["Monto_Num"] * factores).round(2)
     df_rep["Año"] = fechas.dt.year
     df_rep["Mes"] = fechas.dt.to_period("M")
     return df_rep
@@ -2191,7 +2249,7 @@ def _operaciones_divisas_cache_data(
     }
     df = resolver_columnas(df, requeridas, opcionales)
     clave = df["Clave"].fillna("").astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
-    df = df.loc[clave.str.startswith(CLAVES_DIVISAS_EXCLUIR, na=False)].copy()
+    df = df.loc[clave.isin(CLAVES_DIVISAS_EXCLUIR)].copy()
     if df.empty:
         return pd.DataFrame(columns=COLUMNAS_OPERACIONES_DIVISAS)
 
@@ -2612,9 +2670,7 @@ def emitidos_productos_sat(
         "comprobantes_divisas_excluidos": 0,
     }
     claves_base = _normalizar_clave_sat(base["Clave"])
-    claves_divisas_base = claves_base.str.startswith(
-        CLAVES_DIVISAS_EXCLUIR, na=False
-    )
+    claves_divisas_base = claves_base.isin(CLAVES_DIVISAS_EXCLUIR)
     uuids_divisas_base = set(base.loc[claves_divisas_base, "UUID"])
     uuids_divisas_base.discard("")
     atributos_cruce["filas_divisas_excluidas"] = int(claves_divisas_base.sum())
@@ -2637,9 +2693,7 @@ def emitidos_productos_sat(
     d = base.loc[admisibles].copy()
     if not d.empty:
         d["Clave"] = _normalizar_clave_sat(d["Clave"])
-        claves_divisas = d["Clave"].str.startswith(
-            CLAVES_DIVISAS_EXCLUIR, na=False
-        )
+        claves_divisas = d["Clave"].isin(CLAVES_DIVISAS_EXCLUIR)
         excluidas_divisas = claves_divisas | d["UUID"].isin(uuids_divisas_base)
         d = d.loc[~excluidas_divisas].copy()
     if d.empty:
@@ -3015,9 +3069,7 @@ def egresos_productos_sat(
     clave_producto = _normalizar_uuid_clase_sat(
         df[uuid_col] if uuid_col is not None else pd.Series("", index=indice)
     ).reset_index(drop=True)
-    claves_divisas = base["Clave"].str.startswith(
-        CLAVES_DIVISAS_EXCLUIR, na=False
-    )
+    claves_divisas = base["Clave"].isin(CLAVES_DIVISAS_EXCLUIR)
 
     encabezados = pd.DataFrame({
         "UUID": _normalizar_uuid_clase_sat(
@@ -3695,10 +3747,9 @@ def _emitidos_productos_parquet(
             "AND NOT (isfinite(h.tc_header) AND h.tc_header > 0) "
             "AND isfinite(p.tc_dof) AND p.tc_dof > 0"
         )
-        filtro_claves_divisas_sql = " OR ".join(
-            f"starts_with(clase, '{clave}')"
-            for clave in CLAVES_DIVISAS_EXCLUIR
-        )
+        filtro_claves_divisas_sql = "clase IN (" + ", ".join(
+            f"'{clave}'" for clave in CLAVES_DIVISAS_EXCLUIR
+        ) + ")"
         consulta_base = f"""
             WITH p_raw AS (
                 SELECT
@@ -4014,10 +4065,9 @@ def _egresos_productos_parquet(
             "AND NOT (isfinite(h.tc_header) AND h.tc_header > 0) "
             "AND isfinite(p.tc_dof) AND p.tc_dof > 0"
         )
-        filtro_claves_divisas_sql = " OR ".join(
-            f"starts_with(clase, '{clave}')"
-            for clave in CLAVES_DIVISAS_EXCLUIR
-        )
+        filtro_claves_divisas_sql = "clase IN (" + ", ".join(
+            f"'{clave}'" for clave in CLAVES_DIVISAS_EXCLUIR
+        ) + ")"
         consulta_base = f"""
             WITH p AS (
                 SELECT

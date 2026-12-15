@@ -117,6 +117,37 @@ def facturas_a_mxn(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     return out, int((~ok).sum())
 
 
+def aplicar_factor_subtotal_complementos(
+    complementos: pd.DataFrame, facturas: pd.DataFrame
+) -> pd.DataFrame:
+    """Agrega el importe cobrado sin IVA usando el factor subtotal de la factura relacionada."""
+    resultado = complementos.copy()
+    if "Cobro_Efectivo" not in resultado.columns:
+        raise KeyError("Los complementos requieren la columna 'Cobro_Efectivo'.")
+    if "Factor_SubTotal" not in facturas.columns:
+        resultado["Cobro_SubTotal"] = resultado["Cobro_Efectivo"].round(2)
+        return resultado
+
+    uuid_facturas = (
+        facturas["UUID"].fillna("").astype(str).str.strip().str.upper()
+    )
+    factores = pd.Series(
+        facturas["Factor_SubTotal"].astype(float).to_numpy(),
+        index=uuid_facturas,
+    )
+    if "UUID_DR" in resultado.columns:
+        uuid_relacion = (
+            resultado["UUID_DR"].fillna("").astype(str).str.strip().str.upper()
+        )
+        factores_aplicados = uuid_relacion.map(factores).fillna(1.0)
+    else:
+        factores_aplicados = pd.Series(1.0, index=resultado.index)
+    resultado["Cobro_SubTotal"] = (
+        resultado["Cobro_Efectivo"] * factores_aplicados
+    ).round(2)
+    return resultado
+
+
 def resumen_egresos(pue, ppd, complementos, nomina) -> dict:
     """Única función de cálculo de Egresos (tarjetas, desglose anual y gráficas; escalares o Series por año): Facturación = PUE + PPD (Total en MXN);
     Diferencia PPD = Facturación PPD − Complementos (`diferencia_ppd`, sin forzar negativos); Pagado Total = PUE + Complementos; Egreso Total =
@@ -197,7 +228,7 @@ def excluir_cfdis_divisas(facturas: pd.DataFrame, productos: pd.DataFrame) -> tu
 
     clave = (productos[columnas["Clave"]].fillna("").astype(str).str.strip()
              .str.replace(r"\.0$", "", regex=True))
-    filas = productos.loc[clave.str.startswith(CLAVES_DIVISAS_EXCLUIR, na=False)]
+    filas = productos.loc[clave.isin(CLAVES_DIVISAS_EXCLUIR)]
     estadisticas = {
         "conceptos": len(filas),
         "coincidencias": 0,
@@ -296,7 +327,7 @@ def excluir_cfdis_divisas_emitidos(
         productos[columna_clave].fillna("").astype(str).str.strip()
         .str.replace(r"\.0$", "", regex=True)
     )
-    partidas_divisas = productos.loc[claves.str.startswith(CLAVES_DIVISAS_EXCLUIR, na=False)]
+    partidas_divisas = productos.loc[claves.isin(CLAVES_DIVISAS_EXCLUIR)]
     uuids_productos = (
         partidas_divisas[columna_uuid].fillna("").astype(str).str.strip().str.upper()
     )
@@ -885,7 +916,7 @@ def _es_nomina_ingresos(df: pd.DataFrame) -> bool:
 
 
 def _nomina_ingresos_mensual_mxn(df: pd.DataFrame) -> tuple[pd.Series | None, str | None]:
-    """Nómina de ingresos por Fecha de Certificación (o Fecha de Emisión en ese formato), Total y Estatus."""
+    """Nómina de ingresos por Fecha de Certificación (o Fecha de Emisión), Total y Estatus."""
     columnas = _columnas_nomina_ingresos(df)
     if columnas is None:
         return None, "El formato de nómina detectado corresponde a Egresos"
@@ -907,6 +938,60 @@ def _nomina_ingresos_mensual_mxn(df: pd.DataFrame) -> tuple[pd.Series | None, st
         return None, f"{int(fechas.isna().sum())} registro(s) de nómina tienen una fecha de ingreso no válida"
     mensual = pd.DataFrame({"Mes": fechas.dt.to_period("M"), "Valor": total}).dropna(subset=["Mes"])
     return mensual.groupby("Mes")["Valor"].sum(), None
+
+
+def _nomina_egresos_mensual_mxn(
+    df: pd.DataFrame,
+    periodos: pd.PeriodIndex,
+    *,
+    col_importe: str,
+    fecha_preferida: str = "certificacion",
+) -> tuple[pd.Series | None, str | None]:
+    """Nómina agrupada por fecha de certificación o pago, según el criterio solicitado."""
+    col_certificacion = buscar_columna(df.columns, "Fecha de Certificación")
+    col_pago = (
+        buscar_columna(df.columns, "Fecha de Pago")
+        or buscar_columna(df.columns, "Fecha Pago")
+    )
+    col_emision = buscar_columna(df.columns, "Fecha de Emisión")
+    fechas_disponibles = (
+        (col_pago, col_certificacion, col_emision)
+        if fecha_preferida == "pago"
+        else (col_certificacion, col_emision, col_pago)
+    )
+    col_fecha = next((col for col in fechas_disponibles if col is not None), None)
+    col_estatus = buscar_columna(df.columns, "Estatus")
+    col_total = buscar_columna(df.columns, col_importe)
+    faltantes = [
+        nombre
+        for nombre, columna in (
+            ("Fecha de Certificación/Pago/Emisión", col_fecha),
+            (col_importe, col_total),
+            ("Estatus", col_estatus),
+        )
+        if columna is None
+    ]
+    if faltantes:
+        return None, "faltan columnas: " + ", ".join(faltantes)
+    col_tipo = buscar_columna(df.columns, "Tipo de Factura")
+    activos = df[col_estatus].astype(str).str.strip().str.upper().isin(["VIGENTE", "ACTIVO"])
+    d = df[activos]
+    if col_tipo is not None:
+        tipos = d[col_tipo].astype(str).str.strip().str.upper()
+        d = d[tipos.str.contains("NÓMINA|NOMINA", regex=True, na=False)]
+    if d.empty:
+        return pd.Series(dtype=float), None
+    total = a_numero(d[col_total])
+    fechas = a_fecha(d[col_fecha])
+    if total.isna().any():
+        return None, f"{int(total.isna().sum())} registro(s) de nómina tienen un Total no válido"
+    if fechas.isna().any():
+        return None, f"{int(fechas.isna().sum())} registro(s) de nómina tienen una fecha de ingreso no válida"
+    mensual = pd.DataFrame({"Mes": fechas.dt.to_period("M"), "Valor": total}).dropna(subset=["Mes"])
+    return (
+        mensual.groupby("Mes")["Valor"].sum().reindex(periodos, fill_value=0.0).astype(float),
+        None,
+    )
 
 
 def _balance_documental_mensual(df_fac_ing, df_pago_ing, df_fac_egr, df_pago_egr, df_nomina,

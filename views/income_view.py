@@ -38,10 +38,13 @@ from config import (CODIGO_VERSION, REP_VACIO, VISTAS_MODULO, NOMBRE_FECHA,
 
 from core.finance_logic import (resumen_mensual, ncr_por_año, complementos_vigentes,
                                 excluir_complementos_de_cfdis, excluir_complementos_pue,
-                                diferencia_ppd,
+                                diferencia_ppd, excluir_cfdis_divisas,
+                                aplicar_factor_subtotal_complementos,
                                 matriz_anual, _preparar_concentracion, _pagos_por_factura,
                                 _anio_base, _rebase, _desglose_cobros,_resumen_metodo_cobro_global,
-                                _resumen_metodo_cobro, facturas_a_mxn,_nomina_ingresos_mensual_mxn)
+                                _resumen_metodo_cobro, facturas_a_mxn,
+                                _nomina_ingresos_mensual_mxn,
+                                _nomina_egresos_mensual_mxn)
 from debug_log import log_df, log_paso
 
 
@@ -63,9 +66,9 @@ def _uuids_divisas_emitidos_parquet_cache(
                 "Faltan columnas requeridas en el archivo de productos emitidos: "
                 "Clave SAT o Clave, UUID CFDI Emitido."
             )
-        filtro_claves = " OR ".join(
-            f"starts_with(clave, '{clave}')" for clave in CLAVES_DIVISAS_EXCLUIR
-        )
+        filtro_claves = "clave IN (" + ", ".join(
+            f"'{clave}'" for clave in CLAVES_DIVISAS_EXCLUIR
+        ) + ")"
         consulta = f"""
             WITH productos AS (
                 SELECT
@@ -169,9 +172,7 @@ def _excluir_divisas_productos_emitidos(
             .str.strip()
             .str.replace(r"\.0$", "", regex=True)
         )
-        partidas = productos.loc[
-            claves.str.startswith(CLAVES_DIVISAS_EXCLUIR, na=False)
-        ]
+        partidas = productos.loc[claves.isin(CLAVES_DIVISAS_EXCLUIR)]
         cantidad_partidas += len(partidas)
         uuids = (
             partidas[columna_uuid]
@@ -201,14 +202,19 @@ def _excluir_divisas_productos_emitidos(
 
 def _figura_ingresos_egresos(periodos: pd.PeriodIndex, ingresos: pd.Series,
                              egresos: pd.Series, ingresos_nomina: pd.Series | None = None,
+                             egresos_nomina: pd.Series | None = None,
                              mostrar_diferencia: bool = True,
                              forzar_egresos_negativos: bool = False) -> go.Figure:
     
     """Crea una serie mensual con ingresos y egresos alrededor de cero y su diferencia."""
     x = [str(periodo) for periodo in periodos]
     egresos_negativos = -egresos.abs() if forzar_egresos_negativos else -egresos
+    nomina_negativa = (
+        -egresos_nomina.abs() if forzar_egresos_negativos else -egresos_nomina
+    ) if egresos_nomina is not None else None
     ingresos_totales = ingresos + ingresos_nomina if ingresos_nomina is not None else ingresos
-    diferencia = ingresos_totales - egresos
+    egresos_totales = egresos + egresos_nomina if egresos_nomina is not None else egresos
+    diferencia = ingresos_totales - egresos_totales
     fig = go.Figure()
     fig.add_trace(go.Bar(
         x=x, y=ingresos, name="Ingresos", marker_color="#2563EB",
@@ -224,6 +230,12 @@ def _figura_ingresos_egresos(periodos: pd.PeriodIndex, ingresos: pd.Series,
         customdata=egresos,
         hovertemplate="<b>%{x}</b><br>Egresos: $%{customdata:,.2f}<extra></extra>",
     ))
+    if nomina_negativa is not None:
+        fig.add_trace(go.Bar(
+            x=x, y=nomina_negativa, name="Nómina", marker_color="#8B5CF6",
+            customdata=egresos_nomina,
+            hovertemplate="<b>%{x}</b><br>Nómina: $%{customdata:,.2f}<extra></extra>",
+        ))
     if mostrar_diferencia:
         fig.add_trace(go.Scatter(
             x=x, y=diferencia, name="Diferencia", mode="lines+markers",
@@ -245,14 +257,17 @@ def _figura_ingresos_egresos(periodos: pd.PeriodIndex, ingresos: pd.Series,
 
 def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
                                    f_fac_egr, f_pago_egr, f_pago_ing, f_nomina,
-                                   anios_5, ejercicios, pdf_elements: list) -> None:
+                                   anios_5, ejercicios, pdf_elements: list,
+                                   f_productos_egr=None) -> None:
     """Muestra facturación devengada y flujo fiscal mensual de ingresos frente a egresos."""
     st.divider()
     st.subheader(
         "Facturación Neta y Flujo Fiscal",
-        help=("Facturación Neta: facturas emitidas menos NCR y facturas recibidas menos NCR, por fecha de emisión. "
-              "Flujo Fiscal: facturas PUE por fecha de emisión más complementos y nómina por fecha de pago; "
-              "excluye NCR y aplica un filtro adicional a facturas del RFC BMI9704113PA. "
+        help=("Facturación Neta: subtotal sin IVA de facturas emitidas menos NCR y facturas recibidas menos NCR, "
+              "por fecha de emisión, más nómina bruta. "
+              "Flujo Fiscal: subtotal sin IVA de facturas PUE por fecha de emisión más complementos, "
+              "y nómina neta por fecha de pago; "
+              "excluye NCR y elimina CFDI vinculados a claves SAT de divisas. "
               "En ambas, la línea es ingresos menos egresos."),)
     if f_fac_egr is None:
         st.info("Para mostrar la Facturación Neta Mensual falta la Facturación Recibida.")
@@ -267,15 +282,30 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
         return
 
     fac_egr = fac_egr[fac_egr["Fecha"].dt.year.isin(ejercicios)]
-    rfc_divisas = fac_egr["RFC_Emisor"].fillna("").astype(str).str.strip().str.upper().eq("BMI9704113PA")
-    n_divisas = int(rfc_divisas.sum())
-    if n_divisas:
-        st.caption(
-            f"*Filtro adicional por RFC: {n_divisas} factura(s) recibida(s) del "
-            "RFC BMI9704113PA se excluyeron de ambas gráficas; es independiente "
-            "de la exclusión por claves SAT."
-        )
-        fac_egr = fac_egr[~rfc_divisas]
+    uuids_egr_divisas: set[str] = set()
+    if f_productos_egr is not None:
+        try:
+            productos_egr = cargar_base(
+                f_productos_egr,
+                columnas_objetivo={
+                    "Clave", "Codigo SAT", "UUID CFDI Recibido",
+                    "RFC Emisor", "Fecha", "Importe",
+                },
+            )
+            fac_egr, uuids_egr_divisas, estadisticas = excluir_cfdis_divisas(
+                fac_egr, productos_egr
+            )
+            if estadisticas["cfdis_excluidos"]:
+                st.caption(
+                    f"Se excluyeron {estadisticas['cfdis_excluidos']} CFDI recibido(s) "
+                    f"con claves {', '.join(CLAVES_DIVISAS_EXCLUIR)}."
+                )
+        except (KeyError, ValueError) as exc:
+            st.error(
+                f"No se pudieron depurar CFDI recibidos con claves "
+                f"{', '.join(CLAVES_DIVISAS_EXCLUIR)}: {exc}"
+            )
+            return
     fac_egr, n_sin_tc = facturas_a_mxn(fac_egr)
     if n_sin_tc:
         st.warning(f"{n_sin_tc} factura(s) recibida(s) sin Tipo de Cambio válido se excluyeron de las gráficas.")
@@ -293,12 +323,34 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
 
     facturas_ing = fac_ing[~fac_ing["Es_NCR"]]
     facturas_egr = fac_egr[~fac_egr["Es_NCR"]]
-    ncr_ing = sumar_por_mes(fac_ing[fac_ing["Es_NCR"]].assign(Total=lambda d: d["Total"].abs()), "Fecha", "Total")
-    ncr_egr = sumar_por_mes(fac_egr[fac_egr["Es_NCR"]].assign(Total=lambda d: d["Total"].abs()), "Fecha", "Total")
-    ingresos_devengados = sumar_por_mes(facturas_ing, "Fecha", "Total") - ncr_ing
-    egresos_devengados = sumar_por_mes(facturas_egr, "Fecha", "Total") - ncr_egr
+    ncr_ing = sumar_por_mes(
+        fac_ing[fac_ing["Es_NCR"]].assign(SubTotal_MXN=lambda d: d["SubTotal_MXN"].abs()),
+        "Fecha", "SubTotal_MXN",
+    )
+    ncr_egr = sumar_por_mes(
+        fac_egr[fac_egr["Es_NCR"]].assign(SubTotal_MXN=lambda d: d["SubTotal_MXN"].abs()),
+        "Fecha", "SubTotal_MXN",
+    )
+    nomina_raw = cargar_base(f_nomina) if f_nomina is not None else None
+    egresos_nomina_devengada, _ = (
+        _nomina_egresos_mensual_mxn(
+            nomina_raw, periodos, col_importe="Total Percepciones"
+        )
+        if nomina_raw is not None else (None, None)
+    )
+    ingresos_devengados = (
+        sumar_por_mes(facturas_ing, "Fecha", "SubTotal_MXN") - ncr_ing
+    )
+    egresos_sin_nomina = (
+        sumar_por_mes(facturas_egr, "Fecha", "SubTotal_MXN")
+        - ncr_egr
+    )
     fig_neta = _figura_ingresos_egresos(
-        periodos, ingresos_devengados, egresos_devengados, forzar_egresos_negativos=True)
+        periodos, ingresos_devengados,
+        egresos_sin_nomina,
+        egresos_nomina=egresos_nomina_devengada,
+        forzar_egresos_negativos=True,
+    )
     st.markdown("**Facturación Neta Mensual**")
     render_grafica(fig_neta, key="ing_fig_neta",  width="stretch")
 
@@ -311,10 +363,11 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
     })
 
     ingresos_pue = sumar_por_mes(
-        facturas_ing[facturas_ing["Metodo_Pago"].eq("PUE")], "Fecha", "Total")
+        facturas_ing[facturas_ing["Metodo_Pago"].eq("PUE")], "Fecha", "SubTotal_MXN")
     egresos_pue = sumar_por_mes(
-        facturas_egr[facturas_egr["Metodo_Pago"].eq("PUE")], "Fecha", "Total")
-    ingresos_complementos = (sumar_por_mes(rep_ing, "Fecha_Cobro", "Cobro_Efectivo")
+        facturas_egr[facturas_egr["Metodo_Pago"].eq("PUE")], "Fecha", "SubTotal_MXN")
+    rep_ing = aplicar_factor_subtotal_complementos(rep_ing, fac_ing)
+    ingresos_complementos = (sumar_por_mes(rep_ing, "Fecha_Cobro", "Cobro_SubTotal")
                              if f_pago_ing is not None else None)
 
     pagos_egr = None
@@ -330,36 +383,50 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
                 base_pago_egr = base_pago_egr[
                     base_pago_egr[col_estatus].astype(str).str.strip().str.upper().isin(["ACTIVO", "VIGENTE"])
                 ]
-            pagos_egr = preparar_complementos_egresos(base_pago_egr, col_monto, col_fecha)
+            if uuids_egr_divisas:
+                pagos_egr, excluidos = excluir_complementos_de_cfdis(
+                    base_pago_egr, uuids_egr_divisas
+                )
+                if excluidos is None:
+                    st.error(
+                        "Los pagos de Egresos no incluyen UUID DR ni Documento Relacionado "
+                        "para excluir CFDI de divisas."
+                    )
+                    return
+            else:
+                pagos_egr = base_pago_egr
+            pagos_egr = preparar_complementos_egresos(
+                pagos_egr, col_monto, col_fecha, facturas=fac_egr
+            )
             pagos_egr = pagos_egr[pagos_egr["Año"].isin(ejercicios)]
-    ingresos_complementos_egr = (sumar_por_mes(pagos_egr, "Mes", "Monto_Num")
+    ingresos_complementos_egr = (sumar_por_mes(pagos_egr, "Mes", "Pago_SubTotal")
                                  if pagos_egr is not None else None)
 
-    ingresos_nomina = None
-    if f_nomina is not None:
-        ingresos_nomina, _ = _nomina_ingresos_mensual_mxn(cargar_base(f_nomina))
-    if ingresos_nomina is not None:
-        ingresos_nomina = ingresos_nomina.reindex(periodos, fill_value=0.0).astype(float)
+    egresos_nomina_flujo, _ = (
+        _nomina_egresos_mensual_mxn(
+            nomina_raw,
+            periodos,
+            col_importe="Total",
+            fecha_preferida="pago",
+        )
+        if nomina_raw is not None else (None, None)
+    )
 
     flujo_completo = (
         ingresos_complementos is not None
         and ingresos_complementos_egr is not None
-        and ingresos_nomina is not None
+        and egresos_nomina_flujo is not None
     )
     ingresos_flujo = ingresos_pue + (ingresos_complementos if ingresos_complementos is not None else 0)
-    egresos_flujo = egresos_pue + (
-        ingresos_complementos_egr if ingresos_complementos_egr is not None else 0)
-    faltan_flujo = []
-    if ingresos_complementos is None:
-        faltan_flujo.append("Complementos de Pago de Ingresos")
-    if ingresos_complementos_egr is None:
-        faltan_flujo.append("Complementos de Pago de Egresos")
-    if ingresos_nomina is None:
-        faltan_flujo.append("nómina de ingresos con Fecha de Certificación")
-
+    egresos_flujo = (
+        egresos_pue
+        + (ingresos_complementos_egr if ingresos_complementos_egr is not None else 0)
+        + (egresos_nomina_flujo if egresos_nomina_flujo is not None else 0)
+    )
     st.markdown("**Flujo Fiscal Mensual**" if flujo_completo else "**Flujo Fiscal**")
     fig_flujo = _figura_ingresos_egresos(
         periodos, ingresos_flujo, egresos_flujo,
+        egresos_nomina=egresos_nomina_flujo,
         mostrar_diferencia=True)
     render_grafica(fig_flujo, key="ing_fig_flujo",  width="stretch")
     pdf_elements.append({
@@ -384,7 +451,7 @@ def _limpiar_y_formatear(val, prefijo="", sufijo=""):
 
 def modulo_ingresos(file_ingresos_facturas, file_ingresos_pago, anios_5=None,
                     file_egresos_facturas=None, file_egresos_pago=None, file_nomina=None,
-                    file_ingresos_productos=None) -> None:
+                    file_ingresos_productos=None, file_egresos_productos=None) -> None:
     st.title("Facturación Emitida e Ingresos")
 
     if file_ingresos_facturas is None:
@@ -718,7 +785,8 @@ def modulo_ingresos(file_ingresos_facturas, file_ingresos_pago, anios_5=None,
     )
     _bloque_neta_y_flujo_ingresos(
         fac, rep, file_egresos_facturas, file_egresos_pago, file_ingresos_pago,
-        file_nomina, anios_5, ejercicios, pdf_elements)
+        file_nomina, anios_5, ejercicios, pdf_elements,
+        f_productos_egr=file_egresos_productos)
 
     st.divider()
     st.subheader("Exportación de Reporte - Vista Financiera")

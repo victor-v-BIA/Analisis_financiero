@@ -163,7 +163,7 @@ TIIE_DEFECTO = 6.79             # último dato conocido de la TIIE a 28 días de
 
 # Claves SAT para filtrar operaciones de divisas y CFDI relacionados
 CLAVES_DIVISAS_EXCLUIR = (
-    "84121600", "84121601", "84121602", "84121603",
+    "841216", "84121600", "84121601", "84121602", "84121603",
     "84121604", "84121605", "84121606", "84121607",
 )
 SERIES_COMPRA_DIVISAS = frozenset({"BSM390DIV"})  # Serie del encabezado con la que Santander timbra sus ventas de divisas (las comisiones, 84121500, van sin esta serie)
