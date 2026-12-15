@@ -329,7 +329,10 @@ def _bloque_neta_y_flujo_ingresos(fac_ing: pd.DataFrame, rep_ing: pd.DataFrame,
     nomina_raw = cargar_base(f_nomina) if f_nomina is not None else None
     egresos_nomina_devengada, _ = (
         _nomina_egresos_mensual_mxn(
-            nomina_raw, periodos, col_importe="Total Percepciones"
+            nomina_raw,
+            periodos,
+            col_importe="Total",
+            fecha_preferida="pago",
         )
         if nomina_raw is not None else (None, None)
     )
